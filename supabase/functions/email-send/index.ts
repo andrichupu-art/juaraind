@@ -140,13 +140,20 @@ Deno.serve(async (req: Request) => {
       port,
       secure: port === 465,
       auth: { user: acc.email, pass: password },
+      // Batas waktu eksplisit supaya SMTP yang macet tidak menggantung sampai
+      // fungsi dipotong platform (sebelumnya memakai default nodemailer yang panjang).
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 60000,
     });
 
+    const sentAt = new Date();
     const mail: Record<string, unknown> = {
       from: acc.email,
       to,
       subject: subject || '(tanpa subjek)',
       text: message || '',
+      date: sentAt,
     };
     if (in_reply_to) mail.inReplyTo = in_reply_to;
     if (references) mail.references = references;
@@ -164,7 +171,9 @@ Deno.serve(async (req: Request) => {
     let sentFolder: string | null = null;
     let sentError: string | null = null;
     try {
-      const rawMessage = await buildRawMessage(mail);
+      // Pakai Message-ID yang sama dengan email yang benar-benar terkirim, supaya
+      // salinan di Terkirim identik dan balasan penerima nyambung ke salinan itu.
+      const rawMessage = await buildRawMessage({ ...mail, messageId: info.messageId });
       sentFolder = await appendToSent(
         { email: acc.email, password, imap_host: acc.imap_host, imap_port: acc.imap_port },
         rawMessage

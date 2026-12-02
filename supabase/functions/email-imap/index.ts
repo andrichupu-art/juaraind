@@ -145,6 +145,18 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 }
 
+// Isi email didecode sesuai charset yang dideklarasikan pengirim (mis. iso-8859-1,
+// windows-1252). Sebelumnya selalu UTF-8 sehingga email non-UTF-8 tampil rusak.
+// Charset tidak dikenal -> kembali ke UTF-8.
+function decodeBodyText(buffer: ArrayBuffer, charset?: string): string {
+  const label = (charset || 'utf-8').trim().toLowerCase();
+  try {
+    return new TextDecoder(label).decode(buffer);
+  } catch {
+    return new TextDecoder('utf-8').decode(buffer);
+  }
+}
+
 function guessImageMime(filename?: string): string | null {
   const ext = (filename || '').split('.').pop()?.toLowerCase();
   switch (ext) {
@@ -354,7 +366,7 @@ Deno.serve(async (req: Request) => {
           });
           if (downloadedBody?.content && typeof downloadedBody.content[Symbol.asyncIterator] === 'function') {
             const bodyBuffer = await collectDownload(downloadedBody.content, MAX_EMAIL_BODY_BYTES);
-            bodyContent = new TextDecoder().decode(bodyBuffer);
+            bodyContent = decodeBodyText(bodyBuffer, parts.body.parameters?.charset);
             if (parts.body.type.toLowerCase() === 'text/html') html = bodyContent;
           }
         }
