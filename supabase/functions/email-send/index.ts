@@ -43,7 +43,10 @@ const admin = createClient(
   Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
 );
 
-const MAX_ATTACHMENTS_BYTES = 15 * 1024 * 1024;
+// Lampiran dikirim sebagai base64 di dalam JSON (ukurannya membengkak ~33%).
+// Batas 10 MB menjaga request tetap wajar, hemat memori di HP admin, dan jauh
+// dari batas waktu/memori Edge Function.
+const MAX_ATTACHMENTS_BYTES = 10 * 1024 * 1024;
 
 interface IncomingAttachment {
   filename?: string;
@@ -62,7 +65,7 @@ function decodeAttachments(list: unknown): { filename: string; content: Uint8Arr
     try { bytes = Uint8Array.from(atob(raw.content), (c) => c.charCodeAt(0)); }
     catch { throw new Error(`Lampiran "${raw.filename || i + 1}" gagal didekode.`); }
     totalBytes += bytes.length;
-    if (totalBytes > MAX_ATTACHMENTS_BYTES) throw new Error('Total ukuran lampiran melebihi batas 15MB.');
+    if (totalBytes > MAX_ATTACHMENTS_BYTES) throw new Error('Total ukuran lampiran melebihi batas 10MB.');
     return { filename: raw.filename || `lampiran-${i + 1}`, content: bytes, contentType: raw.content_type || 'application/octet-stream' };
   });
 }

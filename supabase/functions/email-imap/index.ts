@@ -78,6 +78,14 @@ async function openClient(acc: { email: string; password: string; imap_host: str
     greetingTimeout: 10000,
     socketTimeout: 30000,
   });
+  // Tanpa listener 'error', EventEmitter bisa melempar uncaught error saat
+  // koneksi diputus server dan menjatuhkan seluruh isolate.
+  client.on('error', (err: Error) => console.error('Koneksi IMAP error:', err));
+  client.on('close', () => {
+    for (const [id, entry] of connectionPool) {
+      if (entry.client === client) connectionPool.delete(id);
+    }
+  });
   await client.connect();
   return client;
 }
@@ -91,15 +99,49 @@ async function openClientWithRetry(acc: { email: string; password: string; imap_
   }
 }
 
-const connectionPool = new Map<string, ImapFlow>();
+// Koneksi IMAP yang masih terbuka disimpan per akun supaya tidak perlu login
+// ulang di setiap request. Batasnya wajib ada: tanpa eviction, isolate yang
+// hidup lama bisa menahan puluhan/ratusan koneksi ke server mail dan memicu
+// limit koneksi ("Unexpected close"/503). Entri dibuang saat idle, saat
+// koneksinya mati, atau saat jumlahnya melewati batas (yang paling lama dulu).
+type PooledConnection = { client: ImapFlow; lastUsed: number };
+const connectionPool = new Map<string, PooledConnection>();
 const connectionPoolPending = new Map<string, Promise<ImapFlow>>();
+const POOL_IDLE_MS = 5 * 60 * 1000;
+const POOL_MAX_ENTRIES = 32;
+const POOL_EVICT_MIN_IDLE_MS = 60 * 1000;
+
+function closePooledConnection(account_id: string, entry: PooledConnection) {
+  if (connectionPool.get(account_id) === entry) connectionPool.delete(account_id);
+  try { entry.client.close(); } catch { /* noop */ }
+}
+
+function sweepConnectionPool() {
+  const now = Date.now();
+  for (const [id, entry] of connectionPool) {
+    if (!entry.client.usable || now - entry.lastUsed > POOL_IDLE_MS) {
+      closePooledConnection(id, entry);
+    }
+  }
+  if (connectionPool.size <= POOL_MAX_ENTRIES) return;
+  const evictable = [...connectionPool.entries()]
+    .filter(([, entry]) => now - entry.lastUsed >= POOL_EVICT_MIN_IDLE_MS)
+    .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+  for (const [id, entry] of evictable) {
+    if (connectionPool.size <= POOL_MAX_ENTRIES) break;
+    closePooledConnection(id, entry);
+  }
+}
 
 async function getPooledClient(account_id: string, acc: { email: string; password: string; imap_host: string; imap_port: number }) {
+  sweepConnectionPool();
   const cached = connectionPool.get(account_id);
   if (cached) {
-    if (cached.usable) return cached;
-    connectionPool.delete(account_id);
-    try { cached.close(); } catch { /* noop */ }
+    if (cached.client.usable) {
+      cached.lastUsed = Date.now();
+      return cached.client;
+    }
+    closePooledConnection(account_id, cached);
   }
   let pending = connectionPoolPending.get(account_id);
   if (!pending) {
@@ -109,7 +151,7 @@ async function getPooledClient(account_id: string, acc: { email: string; passwor
   try {
     const client = await pending;
     if (connectionPoolPending.get(account_id) === pending) {
-      connectionPool.set(account_id, client);
+      connectionPool.set(account_id, { client, lastUsed: Date.now() });
       connectionPoolPending.delete(account_id);
     }
     return client;

@@ -1482,7 +1482,7 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
         <textarea id="mcMessage" rows="8" style="width:100%;border:2px solid var(--line);border-radius:11px;padding:12px 14px;font:600 .88rem var(--body);color:var(--ink);resize:vertical"></textarea>
       </div>
       <div class="fld">
-        <label>Lampiran <span style="text-transform:none;letter-spacing:0;color:var(--mut)">(opsional, maks 15MB total)</span></label>
+        <label>Lampiran <span style="text-transform:none;letter-spacing:0;color:var(--mut)">(opsional, maks 10MB total)</span></label>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn b-ghost sm" id="btnMcAttach">📎 Pilih File</button>
         </div>
@@ -1851,6 +1851,11 @@ async function loadMailAccounts(){
     MAIL_ACCOUNTS=(data?.accounts||[]).sort((a,b)=>
       (a.label||a.email||'').localeCompare((b.label||b.email||''), 'id', {numeric:true, sensitivity:'base'})
     );
+    // Buang jadwal/backoff milik akun yang sudah dihapus supaya map tidak
+    // menumpuk selama dashboard dipakai berhari-hari.
+    const accountIds=new Set(MAIL_ACCOUNTS.map(a=>a.id));
+    for(const id of MAIL_WATCH_LAST_CHECK.keys()) if(!accountIds.has(id)) MAIL_WATCH_LAST_CHECK.delete(id);
+    for(const id of MAIL_WATCH_FAILURES.keys()) if(!accountIds.has(id)) MAIL_WATCH_FAILURES.delete(id);
   }catch(err){
     console.error(err);
     $('#mailList').innerHTML='<div class="mail-empty">Gagal memuat akun: '+escapeHtml(err.message)+'</div>';
@@ -2044,7 +2049,7 @@ async function refreshMailListSilently(){
   const listRequestId=MAIL_LIST_REQUEST_ID;
   if(!accountId || folder!=='INBOX' || MAIL_PAGE!==1 || $('#mailSearch')?.value.trim() || document.hidden)return;
   try{
-    const data=await invokeMailImap({action:'list',account_id:accountId,folder,page:1,page_size:MAIL_PAGE_SIZE});
+    const data=await invokeMailImap({action:'list',account_id:accountId,folder,page:1,page_size:MAIL_PAGE_SIZE},{retry:false});
     if(document.hidden || accountId!==MAIL_ACTIVE || folder!==MAIL_FOLDER || listRequestId!==MAIL_LIST_REQUEST_ID)return;
     const newMsgs=data?.messages||[];
     if(typeof data?.total==='number') MAIL_INBOX_TOTAL=data.total;
@@ -2070,7 +2075,7 @@ async function probeLatestInbox(){
   const folder=MAIL_FOLDER;
   if(!accountId || folder!=='INBOX' || MAIL_PAGE!==1 || $('#mailSearch')?.value.trim() || document.hidden)return;
   try{
-    const data=await invokeMailImap({action:'list',account_id:accountId,folder,page:1,page_size:1});
+    const data=await invokeMailImap({action:'list',account_id:accountId,folder,page:1,page_size:1},{retry:false});
     if(document.hidden || accountId!==MAIL_ACTIVE || folder!==MAIL_FOLDER)return;
     const latest=data?.messages?.[0]?.uid||null;
     const current=MAIL_MSGS[0]?.uid||null;
@@ -2095,8 +2100,20 @@ async function probeLatestInbox(){
 //  - paling banyak beberapa koneksi sekaligus, bukan semuanya serentak
 //  - tanpa retry otomatis untuk polling (siklus berikutnya otomatis mencoba lagi)
 const MAIL_WATCH_OTHER_INTERVAL_MS=300000;
-const MAIL_WATCH_PRIORITY_CONCURRENCY=6, MAIL_WATCH_OTHER_CONCURRENCY=4;
+const MAIL_WATCH_MAX_BACKOFF_MS=600000;
+const MAIL_WATCH_PRIORITY_CONCURRENCY=4, MAIL_WATCH_OTHER_CONCURRENCY=3;
 let MAIL_WATCH_LAST_CHECK=new Map();
+let MAIL_WATCH_FAILURES=new Map();
+
+// Akun yang gagal dicek tidak langsung dicoba lagi tiap menit (itu justru
+// menambah beban saat server mail sedang bermasalah). Intervalnya berlipat
+// 2x tiap kegagalan beruntun, maksimal 10 menit, dan kembali normal setelah
+// satu kali sukses.
+function mailWatchInterval(a){
+  const base=(a.watch_notif||a.id===MAIL_ACTIVE)?MAIL_WATCH_INTERVAL_MS:MAIL_WATCH_OTHER_INTERVAL_MS;
+  const failures=MAIL_WATCH_FAILURES.get(a.id)||0;
+  return failures?Math.min(base*Math.pow(2,failures),MAIL_WATCH_MAX_BACKOFF_MS):base;
+}
 
 async function runLimited(items, limit, worker){
   let next=0;
@@ -2116,7 +2133,7 @@ async function checkMailNotifications(){
     const isPriority=a=>!!a.watch_notif || a.id===MAIL_ACTIVE;
     // Toleransi 5 dtk supaya akun tidak "terlewat" satu siklus karena selisih waktu kecil.
     const isDue=a=>isFirstRun || !MAIL_WATCH_LAST_CHECK.has(a.id) ||
-      now-MAIL_WATCH_LAST_CHECK.get(a.id) >= (isPriority(a)?MAIL_WATCH_INTERVAL_MS:MAIL_WATCH_OTHER_INTERVAL_MS)-5000;
+      now-MAIL_WATCH_LAST_CHECK.get(a.id) >= mailWatchInterval(a)-5000;
     const dueAccounts=MAIL_ACCOUNTS.filter(isDue);
     const priorityAccounts=dueAccounts.filter(isPriority);
     const otherAccounts=dueAccounts.filter(a=>!isPriority(a));
@@ -2130,6 +2147,7 @@ async function checkMailNotifications(){
       MAIL_WATCH_LAST_CHECK.set(a.id,Date.now()-stagger);
       try{
         const data=await invokeMailImap({action:'unseen',account_id:a.id,folder:'INBOX'},{retry:false});
+        MAIL_WATCH_FAILURES.delete(a.id);
         const unseen=data?.unseen||0;
         if(a.id===MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim() &&
           typeof data?.total==='number' && MAIL_INBOX_TOTAL!==null && data.total!==MAIL_INBOX_TOTAL){
@@ -2148,6 +2166,7 @@ async function checkMailNotifications(){
           }
         }
       }catch(err){
+        MAIL_WATCH_FAILURES.set(a.id,(MAIL_WATCH_FAILURES.get(a.id)||0)+1);
         console.warn('Cek unseen gagal untuk akun',a.email,err.message);
       }
     };
@@ -2800,7 +2819,9 @@ $('#mailAccModal').addEventListener('click', e=>{
 
 let MC_ATTACHMENTS=[]; // {file, id}
 let MAIL_REPLY_CONTEXT=null;
-const MC_ATTACH_MAX_TOTAL=15*1024*1024; // 15MB
+// Base64 membuat request ~33% lebih besar; 10MB masih aman untuk memori HP
+// admin dan batas waktu/memori Edge Function email-send.
+const MC_ATTACH_MAX_TOTAL=10*1024*1024; // 10MB
 
 function mcAttachTotalSize(){ return MC_ATTACHMENTS.reduce((s,a)=>s+a.file.size,0); }
 function mcFormatSize(bytes){
@@ -2830,7 +2851,7 @@ $('#mcAttachInput').addEventListener('change', ()=>{
   if(!files.length)return;
   const incoming=files.reduce((s,f)=>s+f.size,0);
   if(mcAttachTotalSize()+incoming>MC_ATTACH_MAX_TOTAL){
-    $('#mcErr').textContent='Total lampiran melebihi batas 15MB.';
+    $('#mcErr').textContent='Total lampiran melebihi batas 10MB.';
     return;
   }
   $('#mcErr').textContent='';
