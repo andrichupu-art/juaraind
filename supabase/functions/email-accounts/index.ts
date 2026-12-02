@@ -128,7 +128,10 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === 'add') {
-      const { label, email, password, imap_host, imap_port, smtp_host, smtp_port } = body;
+      const { label, email: rawEmail, password, imap_host, imap_port, smtp_host, smtp_port } = body;
+      // Alamat email selalu disimpan huruf kecil & tanpa spasi di pinggir, supaya
+      // constraint UNIQUE(email) tidak lolos untuk varian huruf besar/kecil.
+      const email = String(rawEmail ?? '').trim().toLowerCase();
       if (!email || !password) {
         return jsonResponse({ error: 'Email dan kata sandi wajib diisi.' }, 400);
       }
