@@ -146,7 +146,7 @@ Deno.serve(async (req: Request) => {
       const { data, error } = await admin
         .from('email_accounts')
         .insert({
-          label: label || email,
+          label: String(label ?? '').trim().toLowerCase() || email,
           email,
           password_enc,
           imap_host: host,

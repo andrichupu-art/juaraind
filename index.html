@@ -2175,7 +2175,7 @@ async function deleteMailAccount(id){
 $('#btnMailAccAdd').addEventListener('click', async ()=>{
   // Password mailbox cPanel harus diisi terpisah; password login admin aplikasi
   // tidak digunakan untuk autentikasi IMAP/SMTP.
-  const label=$('#maLabel').value.trim(), email=$('#maEmail').value.trim().toLowerCase(), password=$('#maPassword').value;
+  const label=$('#maLabel').value.trim().toLowerCase(), email=$('#maEmail').value.trim().toLowerCase(), password=$('#maPassword').value;
   const imap_host=$('#maImapHost').value.trim()||'toscana.id.rapidplex.com';
   const imap_port=parseInt($('#maImapPort').value)||993;
   const smtp_host=$('#maSmtpHost').value.trim()||'toscana.id.rapidplex.com';
