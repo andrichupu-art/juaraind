@@ -156,7 +156,13 @@ Deno.serve(async (req: Request) => {
         })
         .select('id')
         .single();
-      if (error) throw error;
+      if (error) {
+        // 23505 = unique_violation (email_accounts_email_key): akun sudah ada.
+        if ((error as { code?: string }).code === '23505') {
+          return jsonResponse({ error: `Akun ${email} sudah terdaftar.` }, 409);
+        }
+        throw error;
+      }
       return jsonResponse({ ok: true, id: data.id });
     }
 
