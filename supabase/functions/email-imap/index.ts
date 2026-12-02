@@ -107,13 +107,24 @@ async function openClientWithRetry(acc: { email: string; password: string; imap_
 type PooledConnection = { client: ImapFlow; lastUsed: number };
 const connectionPool = new Map<string, PooledConnection>();
 const connectionPoolPending = new Map<string, Promise<ImapFlow>>();
-const POOL_IDLE_MS = 5 * 60 * 1000;
+const POOL_IDLE_MS = 2 * 60 * 1000;
 const POOL_MAX_ENTRIES = 32;
 const POOL_EVICT_MIN_IDLE_MS = 60 * 1000;
 
 function closePooledConnection(account_id: string, entry: PooledConnection) {
   if (connectionPool.get(account_id) === entry) connectionPool.delete(account_id);
-  try { entry.client.close(); } catch { /* noop */ }
+  const client = entry.client;
+  try {
+    if (client.usable) {
+      // LOGOUT lebih sopan daripada memutus socket: server mail langsung
+      // melepas slot koneksi akun tersebut. Kalau gagal, tutup paksa.
+      client.logout().catch(() => { try { client.close(); } catch { /* noop */ } });
+    } else {
+      client.close();
+    }
+  } catch {
+    try { client.close(); } catch { /* noop */ }
+  }
 }
 
 function sweepConnectionPool() {
