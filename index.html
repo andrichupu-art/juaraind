@@ -1846,7 +1846,7 @@ async function loadMailAccounts(){
   $('#mailList').innerHTML='<div class="mail-empty">Memuat akun…</div>';
   try{
     const {data,error}=await sb.functions.invoke('email-accounts',{body:{action:'list'}});
-    if(error)throw new Error(error.message||'Gagal memuat akun email');
+    if(error)throw new Error(await fnErrorMessage(error,'Gagal memuat akun email'));
     if(data?.error)throw new Error(data.error);
     MAIL_ACCOUNTS=(data?.accounts||[]).sort((a,b)=>
       (a.label||a.email||'').localeCompare((b.label||b.email||''), 'id', {numeric:true, sensitivity:'base'})
@@ -1994,7 +1994,7 @@ async function toggleMailWatch(id){
   renderMailAccList();
   try{
     const {data,error}=await sb.functions.invoke('email-accounts',{body:{action:'toggle_watch',id,watch_notif:next}});
-    if(error)throw new Error(error.message||'Gagal menyimpan');
+    if(error)throw new Error(await fnErrorMessage(error,'Gagal menyimpan'));
     if(data?.error)throw new Error(data.error);
     if(next){
       MAIL_WATCH_BASELINE.delete(id); // akun baru dipantau -> ambil baseline unseen-nya dulu
@@ -2087,15 +2087,49 @@ async function probeLatestInbox(){
 // semua akun), tapi toast/notifikasi browser tetap HANYA untuk akun yang
 // watch_notif-nya aktif (supaya tidak spam toast untuk akun yang memang
 // sengaja tidak mau dipantau notifikasinya).
+// BEBAN SERVER: dulu semua akun (134) dicek serentak tiap 60 dtk, sekitar 29 ribu
+// panggilan per hari ke server mail, sehingga login IMAP sering ditolak/ditutup
+// ("Unexpected close", 503). Sekarang:
+//  - akun yang dipantau (lonceng aktif) + akun yang sedang dibuka: tiap siklus (60 dtk)
+//  - akun lain (hanya untuk badge): tiap MAIL_WATCH_OTHER_INTERVAL_MS (5 menit)
+//  - paling banyak beberapa koneksi sekaligus, bukan semuanya serentak
+//  - tanpa retry otomatis untuk polling (siklus berikutnya otomatis mencoba lagi)
+const MAIL_WATCH_OTHER_INTERVAL_MS=300000;
+const MAIL_WATCH_PRIORITY_CONCURRENCY=6, MAIL_WATCH_OTHER_CONCURRENCY=4;
+let MAIL_WATCH_LAST_CHECK=new Map();
+
+async function runLimited(items, limit, worker){
+  let next=0;
+  const runners=Array.from({length:Math.min(limit,items.length)},async()=>{
+    while(next<items.length){ const item=items[next++]; await worker(item); }
+  });
+  await Promise.all(runners);
+}
+
 async function checkMailNotifications(){
   if(MAIL_WATCH_CHECKING || document.hidden || !document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length)return;
   MAIL_WATCH_CHECKING=true;
   try{
     const isFirstRun=!MAIL_WATCH_BASELINED;
     let inboxTotalChanged=false;
-    await Promise.all(MAIL_ACCOUNTS.map(async a=>{
+    const now=Date.now();
+    const isPriority=a=>!!a.watch_notif || a.id===MAIL_ACTIVE;
+    // Toleransi 5 dtk supaya akun tidak "terlewat" satu siklus karena selisih waktu kecil.
+    const isDue=a=>isFirstRun || !MAIL_WATCH_LAST_CHECK.has(a.id) ||
+      now-MAIL_WATCH_LAST_CHECK.get(a.id) >= (isPriority(a)?MAIL_WATCH_INTERVAL_MS:MAIL_WATCH_OTHER_INTERVAL_MS)-5000;
+    const dueAccounts=MAIL_ACCOUNTS.filter(isDue);
+    const priorityAccounts=dueAccounts.filter(isPriority);
+    const otherAccounts=dueAccounts.filter(a=>!isPriority(a));
+
+    const checkOne=async a=>{
+      // Dicatat sebelum memanggil: akun yang gagal tidak dicoba terus tiap siklus,
+      // tapi menunggu jadwalnya sendiri.
+      // Pada pemeriksaan pertama, jadwal akun non-prioritas disebar ke 5 siklus
+      // berbeda supaya tidak semuanya jatuh tempo (dan menyerbu server) bersamaan.
+      const stagger=(isFirstRun && !isPriority(a)) ? (MAIL_ACCOUNTS.indexOf(a)%5)*MAIL_WATCH_INTERVAL_MS : 0;
+      MAIL_WATCH_LAST_CHECK.set(a.id,Date.now()-stagger);
       try{
-        const data=await invokeMailImap({action:'unseen',account_id:a.id,folder:'INBOX'});
+        const data=await invokeMailImap({action:'unseen',account_id:a.id,folder:'INBOX'},{retry:false});
         const unseen=data?.unseen||0;
         if(a.id===MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim() &&
           typeof data?.total==='number' && MAIL_INBOX_TOTAL!==null && data.total!==MAIL_INBOX_TOTAL){
@@ -2116,7 +2150,13 @@ async function checkMailNotifications(){
       }catch(err){
         console.warn('Cek unseen gagal untuk akun',a.email,err.message);
       }
-    }));
+    };
+
+    await runLimited(priorityAccounts, MAIL_WATCH_PRIORITY_CONCURRENCY, checkOne);
+    // Badge akun penting langsung diperbarui tanpa menunggu akun lain selesai.
+    if(otherAccounts.length){ renderMailAccList(); updateMailAccDropdownBadges(); }
+    await runLimited(otherAccounts, MAIL_WATCH_OTHER_CONCURRENCY, checkOne);
+
     MAIL_WATCH_BASELINED=true;
     if(!isFirstRun && MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim()){
       if(inboxTotalChanged){
@@ -2152,7 +2192,7 @@ async function deleteMailAccount(id){
   if(!await customConfirm('Hapus akun email ini? Password tersimpan juga akan terhapus.'))return;
   try{
     const {data,error}=await sb.functions.invoke('email-accounts',{body:{action:'delete',id}});
-    if(error)throw new Error(error.message||'Gagal menghapus akun');
+    if(error)throw new Error(await fnErrorMessage(error,'Gagal menghapus akun'));
     if(data?.error)throw new Error(data.error);
     toast('Akun email dihapus','ok');
     if(MAIL_ACTIVE===id)MAIL_ACTIVE=null;
@@ -2204,7 +2244,7 @@ $('#btnMailAccAdd').addEventListener('click', async ()=>{
 // tapi percobaan kedua hampir selalu berhasil dalam hitungan detik karena instance
 // function/koneksi sudah "hangat". Daripada langsung menampilkan error ke admin,
 // coba ulang sekali secara diam-diam dulu sebelum benar-benar dianggap gagal.
-async function invokeMailImap(body){
+async function invokeMailImap(body,opts={}){
   const call=async()=>{
     const {data,error}=await sb.functions.invoke('email-imap',{body});
     if(error){
@@ -2218,7 +2258,7 @@ async function invokeMailImap(body){
   try{
     return await call();
   }catch(err){
-    if(err?.status===546 || (err?.status>=400 && err.status<500))throw err;
+    if(opts.retry===false || err?.status===546 || (err?.status>=400 && err.status<500))throw err;
     console.warn('email-imap gagal, mencoba ulang sekali (kemungkinan cold-connect):',err.message);
     return await call();
   }
@@ -2872,7 +2912,14 @@ $('#btnMailSend').addEventListener('click', async ()=>{
     }
     if(attachments.length) body.attachments=attachments;
     const {data,error}=await sb.functions.invoke('email-send',{body});
-    if(error)throw new Error(error.message||'Gagal mengirim');
+    if(error){
+      const msg=await fnErrorMessage(error,'Gagal mengirim');
+      // Kalau koneksi putus / gateway timeout, server bisa saja sudah sempat mengirim.
+      // Beri tahu admin supaya tidak mengirim ulang tanpa memeriksa folder Terkirim.
+      const status=error.context?.status;
+      const uncertain=error.name!=='FunctionsHttpError' || [502,503,504,546].includes(status);
+      throw new Error(uncertain ? msg+' — email mungkin sudah terkirim, cek folder Terkirim sebelum mengirim ulang.' : msg);
+    }
     if(data?.error)throw new Error(data.error);
     if(data?.sent_saved===false) toast(`${replyContext?'Balasan':'Email'} terkirim, tetapi gagal disimpan di Terkirim: `+(data.sent_error||'alasan tidak diketahui'),'err');
     else toast(replyContext?'Balasan terkirim ✓':'Email terkirim ✓','ok');
