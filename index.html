@@ -2182,52 +2182,33 @@ async function checkMailNotifications(force=false){
   try{
     const isFirstRun=!MAIL_WATCH_BASELINED;
     let inboxTotalChanged=false;
-    const now=Date.now();
-    const isPriority=a=>!!a.watch_notif || a.id===MAIL_ACTIVE;
-    // Toleransi 5 dtk supaya akun tidak "terlewat" satu siklus karena selisih waktu kecil.
-    const isDue=a=>isFirstRun || !MAIL_WATCH_LAST_CHECK.has(a.id) ||
-      now-MAIL_WATCH_LAST_CHECK.get(a.id) >= mailWatchInterval(a)-5000;
-    const dueAccounts=force ? MAIL_ACCOUNTS : MAIL_ACCOUNTS.filter(isDue);
-    const priorityAccounts=dueAccounts.filter(isPriority);
-    const otherAccounts=dueAccounts.filter(a=>!isPriority(a));
+    const workerResult=await sb.functions.invoke('email-poll-worker',{body:{force,active_account_id:MAIL_ACTIVE||''}});
+    if(workerResult.error)console.warn('Worker polling gagal:',await fnErrorMessage(workerResult.error,'Gagal memanggil worker polling'));
 
-    const checkOne=async a=>{
-      // Dicatat sebelum memanggil: akun yang gagal tidak dicoba terus tiap siklus,
-      // tapi menunggu jadwalnya sendiri.
-      // Pada pemeriksaan pertama, jadwal akun non-prioritas disebar ke 3 siklus
-      // berbeda supaya tidak semuanya jatuh tempo (dan menyerbu server) bersamaan.
-      const stagger=!force && isFirstRun && !isPriority(a) ? (MAIL_ACCOUNTS.indexOf(a)%3)*MAIL_WATCH_INTERVAL_MS : 0;
-      MAIL_WATCH_LAST_CHECK.set(a.id,Date.now()-stagger);
-      try{
-        const data=await invokeMailImap({action:'unseen',account_id:a.id,folder:'INBOX'},{retry:false});
-        MAIL_WATCH_FAILURES.delete(a.id);
-        const unseen=data?.unseen||0;
-        if(a.id===MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim() &&
-          typeof data?.total==='number' && MAIL_INBOX_TOTAL!==null && data.total!==MAIL_INBOX_TOTAL){
-          inboxTotalChanged=true;
-        }
-        const prev=MAIL_WATCH_BASELINE.has(a.id)?MAIL_WATCH_BASELINE.get(a.id):unseen;
-        MAIL_WATCH_UNSEEN.set(a.id,unseen);
-        MAIL_WATCH_BASELINE.set(a.id,unseen);
-        if(!isFirstRun && unseen!==prev){
-          if(unseen>prev && a.watch_notif){
-            const label=a.label||a.email;
-            toast(`📩 Email baru masuk ke ${label} (${a.email})`,'ok');
-            if(window.Notification && Notification.permission==='granted'){
-              try{ new Notification('Email baru masuk',{body:`${label} — ${a.email}`}); }catch{}
-            }
-          }
-        }
-      }catch(err){
-        MAIL_WATCH_FAILURES.set(a.id,(MAIL_WATCH_FAILURES.get(a.id)||0)+1);
-        console.warn('Cek unseen gagal untuk akun',a.email,err.message);
+    const stateData=await invokeMailImap({action:'states'},{retry:false});
+    const stateMap=new Map((stateData?.states||[]).map(s=>[String(s.account_id),s]));
+
+    for(const a of MAIL_ACCOUNTS){
+      const state=stateMap.get(String(a.id));
+      const unseen=Number(state?.unseen)||0;
+      const failures=Number(state?.failures)||0;
+      if(failures) MAIL_WATCH_FAILURES.set(a.id,failures);
+      else MAIL_WATCH_FAILURES.delete(a.id);
+      if(typeof state?.total==='number' && a.id===MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim() &&
+        MAIL_INBOX_TOTAL!==null && Number(state.total)!==MAIL_INBOX_TOTAL){
+        inboxTotalChanged=true;
       }
-    };
-
-    await runLimited(priorityAccounts, MAIL_WATCH_PRIORITY_CONCURRENCY, checkOne);
-    // Badge akun penting langsung diperbarui tanpa menunggu akun lain selesai.
-    if(otherAccounts.length){ renderMailAccList(); updateMailAccDropdownBadges(); }
-    await runLimited(otherAccounts, MAIL_WATCH_OTHER_CONCURRENCY, checkOne);
+      const prev=MAIL_WATCH_BASELINE.has(a.id)?MAIL_WATCH_BASELINE.get(a.id):unseen;
+      MAIL_WATCH_UNSEEN.set(a.id,unseen);
+      MAIL_WATCH_BASELINE.set(a.id,unseen);
+      if(!isFirstRun && unseen!==prev && unseen>prev && a.watch_notif){
+        const label=a.label||a.email;
+        toast(`📩 Email baru masuk ke ${label} (${a.email})`,'ok');
+        if(window.Notification && Notification.permission==='granted'){
+          try{ new Notification('Email baru masuk',{body:`${label} — ${a.email}`}); }catch{}
+        }
+      }
+    }
 
     MAIL_WATCH_BASELINED=true;
     if(!isFirstRun && MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim()){

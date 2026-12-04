@@ -1,0 +1,154 @@
+import { createClient } from 'npm:@supabase/supabase-js@2';
+import { ImapFlow } from 'npm:imapflow@1.0.98';
+import { requireAdmin } from '../_shared/auth.ts';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
+async function decryptPassword(encoded: string): Promise<string> {
+  const raw = Deno.env.get('EMAIL_ENC_KEY');
+  if (!raw) throw new Error('EMAIL_ENC_KEY belum diset.');
+  const keyBytes = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
+  if (keyBytes.length !== 32) throw new Error('EMAIL_ENC_KEY harus 32 byte.');
+  const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+  const combined = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+  const iv = combined.slice(0, 12);
+  const cipher = combined.slice(12);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+  return new TextDecoder().decode(plain);
+}
+
+const admin = createClient(
+  Deno.env.get('SUPABASE_URL')!,
+  Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+);
+
+async function runLimited<T>(items: T[], limit: number, worker: (item: T) => Promise<void>) {
+  let index = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const item = items[index++];
+      await worker(item);
+    }
+  });
+  await Promise.all(runners);
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  if (req.method !== 'POST') return jsonResponse({ error: 'Method tidak didukung.' }, 405);
+
+  const authHeader = req.headers.get('authorization') || '';
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  const authorizedByServiceRole = serviceRoleKey && authHeader === `Bearer ${serviceRoleKey}`;
+  if (!authorizedByServiceRole) {
+    const denied = await requireAdmin(req);
+    if (denied) return denied;
+  }
+
+  let force = false;
+  let activeAccountId = '';
+  try {
+    const body = await req.json();
+    force = body?.force === true;
+    activeAccountId = typeof body?.active_account_id === 'string' ? body.active_account_id : '';
+  } catch {
+    // Cron sering mengirim body kosong.
+  }
+
+  if (activeAccountId) {
+    await admin.from('email_poll_queue').update({
+      priority: 20,
+      next_run_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }).eq('account_id', activeAccountId);
+  }
+
+  const limitRaw = force ? 20 : 4;
+  const { data: accounts, error: claimError } = await admin.rpc('claim_email_poll_accounts', {
+    p_limit: limitRaw,
+    p_force: force,
+  });
+  if (claimError) return jsonResponse({ error: claimError.message }, 500);
+
+  const queue = Array.isArray(accounts) ? accounts as Array<Record<string, unknown>> : [];
+  let success = 0;
+  let failed = 0;
+
+  await runLimited(queue, 4, async (row) => {
+    const accountId = String(row.account_id);
+    const failures = Number(row.failures) || 0;
+    let client: ImapFlow | null = null;
+    try {
+      const password = await decryptPassword(String(row.password_enc));
+      client = new ImapFlow({
+        host: String(row.imap_host || 'mail.juaraind.com'),
+        port: Number(row.imap_port) || 993,
+        secure: true,
+        auth: { user: String(row.email), pass: password },
+        logger: false,
+        connectionTimeout: 12000,
+        greetingTimeout: 10000,
+        socketTimeout: 30000,
+      });
+      client.on('error', (err: Error) => console.error('IMAP worker error:', accountId, err.message));
+      await client.connect();
+      const status = await client.status('INBOX', { unseen: true, messages: true });
+
+      const unseen = Number(status.unseen) || 0;
+      const total = Number(status.messages) || 0;
+      const now = new Date().toISOString();
+      const { error: stateError } = await admin
+        .from('email_unread_states')
+        .upsert({ account_id: accountId, unseen, total, checked_at: now, last_error: null, failures: 0 });
+      if (stateError) throw stateError;
+
+      const nextInterval = row.watch_notif ? 60_000 : 180_000;
+      const { error: queueError } = await admin
+        .from('email_poll_queue')
+        .update({ next_run_at: new Date(Date.now() + nextInterval).toISOString(), failures: 0, last_error: null, claimed_at: null, updated_at: now })
+        .eq('account_id', accountId);
+      if (queueError) throw queueError;
+      success++;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const nextFailures = failures + 1;
+      const base = row.watch_notif ? 60_000 : 180_000;
+      const delay = Math.min(base * Math.pow(2, nextFailures), 600_000);
+      const now = new Date().toISOString();
+      await admin.from('email_unread_states').update({
+        checked_at: now,
+        last_error: message,
+        failures: nextFailures,
+      }).eq('account_id', accountId);
+      await admin.from('email_poll_queue').update({
+        next_run_at: new Date(Date.now() + delay).toISOString(),
+        failures: nextFailures,
+        last_error: message,
+        claimed_at: null,
+        updated_at: now,
+      }).eq('account_id', accountId);
+      failed++;
+      console.warn('Email poll failed:', accountId, message);
+    } finally {
+      if (client) {
+        try {
+          if (client.usable) await client.logout();
+        } catch { /* noop */ }
+        try { client.close(); } catch { /* noop */ }
+      }
+    }
+  });
+
+  return jsonResponse({ processed: queue.length, success, failed });
+});

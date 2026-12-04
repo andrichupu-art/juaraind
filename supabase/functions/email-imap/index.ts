@@ -269,6 +269,14 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ folders });
     }
 
+    if (action === 'states') {
+      const { data, error } = await admin
+        .from('email_unread_states')
+        .select('account_id, unseen, total, checked_at, last_error, failures');
+      if (error) throw error;
+      return jsonResponse({ states: data || [] });
+    }
+
     if (action === 'unseen') {
       const folder = body.folder || 'INBOX';
       const status = await client.status(folder, { unseen: true, messages: true });
