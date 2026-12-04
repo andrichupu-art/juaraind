@@ -80,7 +80,7 @@ async function openClient(acc: { email: string; password: string; imap_host: str
   });
   // Tanpa listener 'error', EventEmitter bisa melempar uncaught error saat
   // koneksi diputus server dan menjatuhkan seluruh isolate.
-  client.on('error', (err: Error) => console.error('Koneksi IMAP error:', err));
+  client.on('error', () => {});
   client.on('close', () => {
     for (const [id, entry] of connectionPool) {
       if (entry.client === client) connectionPool.delete(id);
@@ -93,8 +93,7 @@ async function openClient(acc: { email: string; password: string; imap_host: str
 async function openClientWithRetry(acc: { email: string; password: string; imap_host: string; imap_port: number }) {
   try {
     return await openClient(acc);
-  } catch (err) {
-    console.error('Percobaan pertama koneksi IMAP gagal, mencoba ulang sekali:', err);
+  } catch {
     return await openClient(acc);
   }
 }

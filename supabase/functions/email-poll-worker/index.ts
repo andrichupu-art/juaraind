@@ -82,12 +82,21 @@ Deno.serve(async (req: Request) => {
   if (claimError) return jsonResponse({ error: claimError.message }, 500);
 
   const queue = Array.isArray(accounts) ? accounts as Array<Record<string, unknown>> : [];
+  const accountIds = queue.map((row) => String(row.account_id));
+  const { data: queueStates, error: queueStatesError } = accountIds.length
+    ? await admin.from('email_poll_queue').select('account_id, last_error').in('account_id', accountIds)
+    : { data: [], error: null };
+  if (queueStatesError) return jsonResponse({ error: queueStatesError.message }, 500);
+  const previousErrors = new Map(
+    (queueStates || []).map((state) => [String(state.account_id), state.last_error as string | null]),
+  );
   let success = 0;
   let failed = 0;
 
   await runLimited(queue, 4, async (row) => {
     const accountId = String(row.account_id);
     const failures = Number(row.failures) || 0;
+    const previousError = previousErrors.get(accountId) || null;
     let client: ImapFlow | null = null;
     try {
       const password = await decryptPassword(String(row.password_enc));
@@ -101,7 +110,7 @@ Deno.serve(async (req: Request) => {
         greetingTimeout: 10000,
         socketTimeout: 30000,
       });
-      client.on('error', (err: Error) => console.error('IMAP worker error:', accountId, err.message));
+      client.on('error', () => {});
       await client.connect();
       const status = await client.status('INBOX', { unseen: true, messages: true });
 
@@ -126,12 +135,12 @@ Deno.serve(async (req: Request) => {
       const base = row.watch_notif ? 60_000 : 180_000;
       const delay = Math.min(base * Math.pow(2, nextFailures), 600_000);
       const now = new Date().toISOString();
-      await admin.from('email_unread_states').update({
+      const { error: stateError } = await admin.from('email_unread_states').update({
         checked_at: now,
         last_error: message,
         failures: nextFailures,
       }).eq('account_id', accountId);
-      await admin.from('email_poll_queue').update({
+      const { error: queueError } = await admin.from('email_poll_queue').update({
         next_run_at: new Date(Date.now() + delay).toISOString(),
         failures: nextFailures,
         last_error: message,
@@ -139,7 +148,12 @@ Deno.serve(async (req: Request) => {
         updated_at: now,
       }).eq('account_id', accountId);
       failed++;
-      console.warn('Email poll failed:', accountId, message);
+      if (stateError || queueError) {
+        console.error('Gagal menyimpan status polling email:', accountId, stateError?.message || queueError?.message);
+      }
+      if (previousError !== message) {
+        console.warn('Email poll failed:', accountId, message);
+      }
     } finally {
       if (client) {
         try {
