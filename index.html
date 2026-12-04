@@ -3158,7 +3158,7 @@ function renderUsageTrends(data){
   container.append(list);
 }
 function renderSupabaseUsage(data,clientError=''){
-  if(clientError&&data)data={...data,stale:true};
+  if(clientError&&data)data={...data,stale:Boolean(data.metrics?.length||data.history?.length)};
   supabaseUsageData=data;
   $('#usageUpdatedAt').textContent=data?.fetchedAt?`Pembaruan: ${usageDate(data.fetchedAt)}`:'Belum diperbarui';
   const dashboard=$('#usageDashboardLink');
@@ -3179,12 +3179,12 @@ async function loadSupabaseUsage(){
       const status=error.context?.status;
       const message=status===401||status===403?'Sesi berakhir atau akses admin tidak tersedia. Login ulang dan coba kembali.':
         (!navigator.onLine?'Offline. Periksa koneksi internet lalu coba lagi.':'Gagal memuat data monitoring. Coba lagi.');
-      renderSupabaseUsage(supabaseUsageData||{configured:true,stale:true,metrics:[],history:[]},message);
+      renderSupabaseUsage(supabaseUsageData||{configured:true,stale:false,metrics:[],history:[]},message);
     }else{
       renderSupabaseUsage(data);
     }
   }catch{
-    renderSupabaseUsage(supabaseUsageData||{configured:true,stale:true,metrics:[],history:[]},
+    renderSupabaseUsage(supabaseUsageData||{configured:true,stale:false,metrics:[],history:[]},
       !navigator.onLine?'Offline. Periksa koneksi internet lalu coba lagi.':'Gagal memuat data monitoring. Coba lagi.');
   }finally{
     supabaseUsageLoaded=true;
