@@ -117,10 +117,19 @@ Deno.serve(async (req: Request) => {
       const unseen = Number(status.unseen) || 0;
       const total = Number(status.messages) || 0;
       const now = new Date().toISOString();
-      const { error: stateError } = await admin
+      const { data: currentState, error: readStateError } = await admin
         .from('email_unread_states')
-        .upsert({ account_id: accountId, unseen, total, checked_at: now, last_error: null, failures: 0 });
-      if (stateError) throw stateError;
+        .select('unseen, total, last_error, failures')
+        .eq('account_id', accountId)
+        .maybeSingle();
+      if (readStateError) throw readStateError;
+      if (!currentState || currentState.unseen !== unseen || currentState.total !== total ||
+        currentState.last_error !== null || currentState.failures !== 0) {
+        const { error: stateError } = await admin
+          .from('email_unread_states')
+          .upsert({ account_id: accountId, unseen, total, checked_at: now, last_error: null, failures: 0 });
+        if (stateError) throw stateError;
+      }
 
       const nextInterval = row.watch_notif ? 60_000 : 180_000;
       const { error: queueError } = await admin

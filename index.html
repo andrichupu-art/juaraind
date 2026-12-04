@@ -1750,6 +1750,7 @@ let MAIL_INBOX_TOTAL=null, MAIL_INBOX_PROBE_COUNT=0;
 let MAIL_FOLDER_REQUEST_ID=0, MAIL_LIST_REQUEST_ID=0, MAIL_READ_REQUEST_ID=0;
 let MAIL_WATCH_UNSEEN=new Map(), MAIL_WATCH_BASELINE=new Map(), MAIL_WATCH_TIMER=null, MAIL_WATCH_BASELINED=false;
 let MAIL_WATCH_CHECKING=false;
+let MAIL_WATCH_REALTIME_CHANNEL=null, MAIL_WATCH_REALTIME_READY=false;
 let MAIL_SEARCH_TIMER=null;
 const MAIL_WATCH_INTERVAL_MS=60000;
 
@@ -1763,6 +1764,11 @@ async function checkSession(){
 }
 function showLogin(){
   stopMailWatch();
+  if(MAIL_WATCH_REALTIME_CHANNEL){
+    void sb.removeChannel(MAIL_WATCH_REALTIME_CHANNEL);
+    MAIL_WATCH_REALTIME_CHANNEL=null;
+    MAIL_WATCH_REALTIME_READY=false;
+  }
   $('#loginView').style.display='flex'; $('#appShell').classList.remove('show','email-only'); $('#hdRight').style.display='none'; document.querySelector('header').style.display='none';
   closeWhoDropdown();
 }
@@ -1851,11 +1857,9 @@ async function loadMailAccounts(){
     MAIL_ACCOUNTS=(data?.accounts||[]).sort((a,b)=>
       (a.label||a.email||'').localeCompare((b.label||b.email||''), 'id', {numeric:true, sensitivity:'base'})
     );
-    // Buang jadwal/backoff milik akun yang sudah dihapus supaya map tidak
-    // menumpuk selama dashboard dipakai berhari-hari.
-    const accountIds=new Set(MAIL_ACCOUNTS.map(a=>a.id));
-    for(const id of MAIL_WATCH_LAST_CHECK.keys()) if(!accountIds.has(id)) MAIL_WATCH_LAST_CHECK.delete(id);
-    for(const id of MAIL_WATCH_FAILURES.keys()) if(!accountIds.has(id)) MAIL_WATCH_FAILURES.delete(id);
+    const accountIds=new Set(MAIL_ACCOUNTS.map(a=>String(a.id)));
+    for(const id of MAIL_WATCH_UNSEEN.keys()) if(!accountIds.has(String(id))) MAIL_WATCH_UNSEEN.delete(id);
+    for(const id of MAIL_WATCH_BASELINE.keys()) if(!accountIds.has(String(id))) MAIL_WATCH_BASELINE.delete(id);
   }catch(err){
     console.error(err);
     $('#mailList').innerHTML='<div class="mail-empty">Gagal memuat akun: '+escapeHtml(err.message)+'</div>';
@@ -2002,7 +2006,6 @@ async function toggleMailWatch(id){
     if(error)throw new Error(await fnErrorMessage(error,'Gagal menyimpan'));
     if(data?.error)throw new Error(data.error);
     if(next){
-      MAIL_WATCH_BASELINE.delete(id); // akun baru dipantau -> ambil baseline unseen-nya dulu
       startMailWatch();
       let permission=window.Notification?.permission||'unsupported';
       if(permissionRequest){
@@ -2018,8 +2021,6 @@ async function toggleMailWatch(id){
       'ok');
     }else{
       toast(`Notifikasi dimatikan untuk ${acc.email}`,'ok');
-      MAIL_WATCH_UNSEEN.delete(id);
-      MAIL_WATCH_BASELINE.delete(id);
       renderMailAccList();
       updateMailAccDropdownBadges();
     }
@@ -2092,20 +2093,9 @@ async function probeLatestInbox(){
 // semua akun), tapi toast/notifikasi browser tetap HANYA untuk akun yang
 // watch_notif-nya aktif (supaya tidak spam toast untuk akun yang memang
 // sengaja tidak mau dipantau notifikasinya).
-// BEBAN SERVER: dulu semua akun (134) dicek serentak tiap 60 dtk, sekitar 29 ribu
-// panggilan per hari ke server mail, sehingga login IMAP sering ditolak/ditutup
-// ("Unexpected close", 503). Sekarang:
-//  - akun yang dipantau (lonceng aktif) + akun yang sedang dibuka: tiap siklus (60 dtk)
-//  - akun lain (hanya untuk badge): tiap MAIL_WATCH_OTHER_INTERVAL_MS (3 menit)
-//  - paling banyak beberapa koneksi sekaligus, bukan semuanya serentak
-//  - tanpa retry otomatis untuk polling (siklus berikutnya otomatis mencoba lagi)
-//  - hanya satu tab yang polling (lihat pemilihan leader di bawah)
-const MAIL_WATCH_OTHER_INTERVAL_MS=180000;
-const MAIL_WATCH_MAX_BACKOFF_MS=600000;
-const MAIL_WATCH_PRIORITY_CONCURRENCY=4, MAIL_WATCH_OTHER_CONCURRENCY=3;
-let MAIL_WATCH_LAST_CHECK=new Map();
-let MAIL_WATCH_FAILURES=new Map();
-
+// Worker memproses antrean akun secara terbatas. Dashboard menerima snapshot
+// unread melalui Realtime; polling snapshot tetap menjadi fallback saat channel
+// tidak tersambung. Satu tab saja yang memicu worker agar tidak menggandakan beban.
 // Banyak tab/device yang membuka dashboard tidak boleh melipatgandakan polling.
 // Tiap tab menulis heartbeat ke localStorage; hanya pemilik heartbeat terbaru
 // yang menjalankan timer polling. Kalau tab leader ditutup/berpindah ke
@@ -2157,71 +2147,81 @@ function refreshMailLeadership(){
   }
 }
 
-// Akun yang gagal dicek tidak langsung dicoba lagi tiap menit (itu justru
-// menambah beban saat server mail sedang bermasalah). Untuk akun prioritas,
-// intervalnya berlipat 2x tiap kegagalan beruntun sampai maksimal 10 menit;
-// akun non-prioritas awalnya 3 menit, lalu backoff progresif hingga maksimal
-// 10 menit. Kembali normal setelah satu kali sukses.
-function mailWatchInterval(a){
-  const base=(a.watch_notif||a.id===MAIL_ACTIVE)?MAIL_WATCH_INTERVAL_MS:MAIL_WATCH_OTHER_INTERVAL_MS;
-  const failures=MAIL_WATCH_FAILURES.get(a.id)||0;
-  return failures?Math.min(base*Math.pow(2,failures),MAIL_WATCH_MAX_BACKOFF_MS):base;
+function applyMailUnreadState(state, notify=true, render=true){
+  if(!state?.account_id)return;
+  const accountId=String(state.account_id);
+  const account=MAIL_ACCOUNTS.find(a=>String(a.id)===accountId);
+  if(!account)return;
+  const unseen=Math.max(0,Number(state.unseen)||0);
+  const previous=MAIL_WATCH_BASELINE.get(accountId);
+  MAIL_WATCH_UNSEEN.set(accountId,unseen);
+  MAIL_WATCH_BASELINE.set(accountId,unseen);
+  if(notify && previous!==undefined && unseen>previous && account.watch_notif){
+    const label=account.label||account.email;
+    toast(`📩 Email baru masuk ke ${label} (${account.email})`,'ok');
+    if(window.Notification && Notification.permission==='granted'){
+      try{ new Notification('Email baru masuk',{body:`${label} — ${account.email}`}); }catch{}
+    }
+  }
+
+  if(accountId===MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim()){
+    if(MAIL_INBOX_TOTAL!==null && typeof state.total==='number' && Number(state.total)!==MAIL_INBOX_TOTAL){
+      MAIL_INBOX_TOTAL=Number(state.total);
+      MAIL_INBOX_PROBE_COUNT=0;
+      void refreshMailListSilently();
+    }
+  }
+
+  if(render){
+    renderMailAccList();
+    updateMailAccDropdownBadges();
+  }
 }
 
-async function runLimited(items, limit, worker){
-  let next=0;
-  const runners=Array.from({length:Math.min(limit,items.length)},async()=>{
-    while(next<items.length){ const item=items[next++]; await worker(item); }
-  });
-  await Promise.all(runners);
+async function syncMailUnreadStates(notify=false){
+  const data=await invokeMailImap({action:'states'},{retry:false});
+  for(const state of data?.states||[]) applyMailUnreadState(state,notify,false);
+  MAIL_WATCH_BASELINED=true;
+  renderMailAccList();
+  updateMailAccDropdownBadges();
+}
+
+function startMailUnreadRealtime(){
+  if(MAIL_WATCH_REALTIME_CHANNEL)return;
+  MAIL_WATCH_REALTIME_CHANNEL=sb.channel('email-unread-states')
+    .on('postgres_changes',{event:'INSERT',schema:'public',table:'email_unread_states'},payload=>{
+      applyMailUnreadState(payload.new);
+    })
+    .on('postgres_changes',{event:'UPDATE',schema:'public',table:'email_unread_states'},payload=>{
+      applyMailUnreadState(payload.new);
+    })
+    .subscribe(status=>{
+      MAIL_WATCH_REALTIME_READY=status==='SUBSCRIBED';
+      if(MAIL_WATCH_REALTIME_READY){
+        syncMailUnreadStates(MAIL_WATCH_BASELINED).catch(err=>{
+          console.warn('Sinkronisasi badge gagal:',err.message);
+        });
+      }
+    });
 }
 
 async function checkMailNotifications(force=false){
   if((!force && !isMailLeader()) || MAIL_WATCH_CHECKING || document.hidden || !document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length)return;
   MAIL_WATCH_CHECKING=true;
   try{
-    const isFirstRun=!MAIL_WATCH_BASELINED;
-    let inboxTotalChanged=false;
     const workerResult=await sb.functions.invoke('email-poll-worker',{body:{force,active_account_id:MAIL_ACTIVE||''}});
     if(workerResult.error)console.warn('Worker polling gagal:',await fnErrorMessage(workerResult.error,'Gagal memanggil worker polling'));
 
-    const stateData=await invokeMailImap({action:'states'},{retry:false});
-    const stateMap=new Map((stateData?.states||[]).map(s=>[String(s.account_id),s]));
-
-    for(const a of MAIL_ACCOUNTS){
-      const state=stateMap.get(String(a.id));
-      const unseen=Number(state?.unseen)||0;
-      const failures=Number(state?.failures)||0;
-      if(failures) MAIL_WATCH_FAILURES.set(a.id,failures);
-      else MAIL_WATCH_FAILURES.delete(a.id);
-      if(typeof state?.total==='number' && a.id===MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim() &&
-        MAIL_INBOX_TOTAL!==null && Number(state.total)!==MAIL_INBOX_TOTAL){
-        inboxTotalChanged=true;
-      }
-      const prev=MAIL_WATCH_BASELINE.has(a.id)?MAIL_WATCH_BASELINE.get(a.id):unseen;
-      MAIL_WATCH_UNSEEN.set(a.id,unseen);
-      MAIL_WATCH_BASELINE.set(a.id,unseen);
-      if(!isFirstRun && unseen!==prev && unseen>prev && a.watch_notif){
-        const label=a.label||a.email;
-        toast(`📩 Email baru masuk ke ${label} (${a.email})`,'ok');
-        if(window.Notification && Notification.permission==='granted'){
-          try{ new Notification('Email baru masuk',{body:`${label} — ${a.email}`}); }catch{}
-        }
-      }
+    if(!MAIL_WATCH_REALTIME_READY){
+      await syncMailUnreadStates(MAIL_WATCH_BASELINED);
     }
 
-    MAIL_WATCH_BASELINED=true;
-    if(!isFirstRun && MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim()){
-      if(inboxTotalChanged){
-        MAIL_INBOX_PROBE_COUNT=0;
-        await refreshMailListSilently();
-      }else if(++MAIL_INBOX_PROBE_COUNT>=10){
+    if(!MAIL_WATCH_REALTIME_READY && MAIL_ACTIVE && MAIL_FOLDER==='INBOX' && MAIL_PAGE===1 && !$('#mailSearch')?.value.trim()){
+      if(++MAIL_INBOX_PROBE_COUNT>=10){
         MAIL_INBOX_PROBE_COUNT=0;
         await probeLatestInbox();
       }
     }
-    renderMailAccList();
-    updateMailAccDropdownBadges();
   }finally{
     MAIL_WATCH_CHECKING=false;
   }
@@ -2229,6 +2229,7 @@ async function checkMailNotifications(force=false){
 
 function startMailWatch(){
   if(document.hidden || !document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length) return;
+  startMailUnreadRealtime();
   refreshMailLeadership();
   if(MAIL_LEADER_TIMER)return;
   MAIL_LEADER_TIMER=setInterval(()=>{
