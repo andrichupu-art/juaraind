@@ -290,6 +290,9 @@ body{overflow-x:hidden}
 .mail-acc-del{width:28px;height:28px;border-radius:8px;border:1.5px solid var(--line);background:#fff;color:var(--mut);display:flex;align-items:center;justify-content:center;flex-shrink:0;cursor:pointer;transition:.15s}
 .mail-acc-del svg{width:14px;height:14px}
 .mail-acc-del:hover{border-color:var(--red);color:var(--red);background:#FDEEEE}
+.mail-acc-edit{width:28px;height:28px;border-radius:8px;border:1.5px solid var(--line);background:#fff;color:var(--mut);display:flex;align-items:center;justify-content:center;flex-shrink:0;cursor:pointer;transition:.15s}
+.mail-acc-edit svg{width:14px;height:14px}
+.mail-acc-edit:hover{border-color:var(--navy);color:var(--navy);background:#EEF3FA}
 .mail-acc-watch{width:28px;height:28px;border-radius:8px;border:1.5px solid var(--line);background:#fff;color:var(--mut);display:flex;align-items:center;justify-content:center;flex-shrink:0;cursor:pointer;transition:.15s}
 .mail-acc-watch svg{width:14px;height:14px}
 .mail-acc-watch:hover{border-color:var(--gold);color:var(--gold)}
@@ -2056,6 +2059,7 @@ async function fnErrorMessage(error, fallback){
 
 const ACC_TRASH_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>';
 const ACC_BELL_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>';
+const ACC_EDIT_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
 function renderMailAccList(){
   const q=($('#maSearch')?.value||'').trim().toLowerCase();
   const wrap=$('#mailAccList');
@@ -2081,15 +2085,50 @@ function renderMailAccList(){
         <b>${escapeHtml(a.label||'-')}${unread>0?`<span class="mail-acc-unread">${unread>99?'99+':unread}</span>`:''}</b>
         <span>${escapeHtml(a.email)}</span>
       </div>
+      <button class="mail-acc-edit" data-edit-label="${a.id}" title="Ubah label" aria-label="Ubah label ${escapeHtml(a.label||a.email)}">${ACC_EDIT_SVG}</button>
       <button class="mail-acc-watch${a.watch_notif?' on':''}" data-watch-acc="${a.id}" title="${watchTitle}">${ACC_BELL_SVG}</button>
       <button class="mail-acc-del" data-del-acc="${a.id}" title="Hapus akun">${ACC_TRASH_SVG}</button>
     </div>`;
   }).join('');
+  wrap.querySelectorAll('[data-edit-label]').forEach(b=>b.addEventListener('click', ()=>updateMailAccountLabel(b.dataset.editLabel)));
   wrap.querySelectorAll('[data-del-acc]').forEach(b=>b.addEventListener('click', ()=>deleteMailAccount(b.dataset.delAcc)));
   wrap.querySelectorAll('[data-watch-acc]').forEach(b=>b.addEventListener('click', ()=>toggleMailWatch(b.dataset.watchAcc)));
 }
 
 $('#maSearch')?.addEventListener('input', renderMailAccList);
+
+async function updateMailAccountLabel(id){
+  const account=MAIL_ACCOUNTS.find(a=>String(a.id)===String(id));
+  if(!account)return;
+  const input=window.prompt('Masukkan label baru untuk '+account.email+':',account.label||'');
+  if(input===null)return;
+  const label=input.trim().toLowerCase();
+  if(!label){
+    toast('Label tidak boleh kosong.','err');
+    return;
+  }
+  if(label.length>80){
+    toast('Label maksimal 80 karakter.','err');
+    return;
+  }
+  try{
+    const {data,error}=await sb.functions.invoke('email-accounts',{body:{action:'update_label',id,label}});
+    if(error)throw new Error(await fnErrorMessage(error,'Gagal menyimpan label'));
+    if(data?.error)throw new Error(data.error);
+    account.label=data.label||label;
+    MAIL_ACCOUNTS.sort((a,b)=>
+      (a.label||a.email||'').localeCompare((b.label||b.email||''),'id',{numeric:true,sensitivity:'base'})
+    );
+    $('#mailAcc').innerHTML=MAIL_ACCOUNTS.map(a=>`<option value="${a.id}">${escapeHtml(a.label||a.email)}</option>`).join('');
+    $('#mailAcc').value=MAIL_ACTIVE||'';
+    ensureCsel($('#mailAcc'));
+    renderMailAccList();
+    toast('Label akun berhasil diubah.','ok');
+  }catch(err){
+    console.error(err);
+    toast('Gagal mengubah label: '+(err.message||'terjadi kesalahan'),'err');
+  }
+}
 
 $('#maAddToggle')?.addEventListener('click', ()=>{
   $('#maAddToggle').classList.toggle('open');

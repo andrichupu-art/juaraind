@@ -4,6 +4,7 @@
 //
 // body: { action: 'list' }
 // body: { action: 'add', label, email, password, imap_host?, imap_port?, smtp_host?, smtp_port? }
+// body: { action: 'update_label', id, label }
 // body: { action: 'update_password', id, password }
 // body: { action: 'delete', id }
 // body: { action: 'toggle_watch', id, watch_notif }
@@ -164,6 +165,26 @@ Deno.serve(async (req: Request) => {
         throw error;
       }
       return jsonResponse({ ok: true, id: data.id });
+    }
+
+    if (action === 'update_label') {
+      const { id, label: rawLabel } = body;
+      const label = String(rawLabel ?? '').trim().toLowerCase();
+      if (!id || !label) {
+        return jsonResponse({ error: 'ID akun dan label wajib diisi.' }, 400);
+      }
+      if (label.length > 80) {
+        return jsonResponse({ error: 'Label maksimal 80 karakter.' }, 400);
+      }
+      const { data, error } = await admin
+        .from('email_accounts')
+        .update({ label })
+        .eq('id', id)
+        .select('id')
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return jsonResponse({ error: 'Akun tidak ditemukan.' }, 404);
+      return jsonResponse({ ok: true, label });
     }
 
     if (action === 'update_password') {
