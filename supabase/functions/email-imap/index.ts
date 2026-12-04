@@ -254,6 +254,15 @@ Deno.serve(async (req: Request) => {
   try {
     const body = await req.json();
     const { action, account_id } = body;
+
+    if (action === 'states') {
+      const { data, error } = await admin
+        .from('email_unread_states')
+        .select('account_id, unseen, total, checked_at, last_error, failures');
+      if (error) throw error;
+      return jsonResponse({ states: data || [] });
+    }
+
     if (!account_id) return jsonResponse({ error: 'account_id wajib diisi.' }, 400);
     account_id_used = account_id;
 
@@ -266,14 +275,6 @@ Deno.serve(async (req: Request) => {
         .filter((f: { flags?: Set<string> }) => !f.flags?.has?.('\\Noselect'))
         .map((f: { path: string; name?: string; specialUse?: string }) => ({ path: f.path, name: specialUseLabel(f) }));
       return jsonResponse({ folders });
-    }
-
-    if (action === 'states') {
-      const { data, error } = await admin
-        .from('email_unread_states')
-        .select('account_id, unseen, total, checked_at, last_error, failures');
-      if (error) throw error;
-      return jsonResponse({ states: data || [] });
     }
 
     if (action === 'unseen') {
