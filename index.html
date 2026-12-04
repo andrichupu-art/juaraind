@@ -304,6 +304,15 @@ body{overflow-x:hidden}
 .mail-acc-row-info{position:relative}
 .mail-acc-unread{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--red);color:#fff;font:800 .66rem var(--body);margin-left:7px;vertical-align:middle}
 .mail-acc-empty{color:var(--mut);font-size:.82rem;text-align:center;padding:20px 4px}
+.mail-account-email-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.mail-account-domain{background:#f8fafc!important;color:var(--mut)!important}
+.mail-account-label-row{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:12px}
+.mail-account-label-row .fld{min-width:0}
+.mail-label-from-email{display:flex;align-items:center;gap:9px;color:var(--mut);font:700 .78rem var(--body);cursor:pointer}
+.mail-label-from-email input{width:18px;height:18px;accent-color:var(--navy);flex-shrink:0}
+@media(max-width:520px){
+  .mail-account-email-grid,.mail-account-label-row{grid-template-columns:1fr}
+}
 .acc-toggle-h{cursor:pointer;user-select:none;justify-content:space-between!important}
 .acc-toggle-h svg{width:15px;height:15px;color:var(--navy);transition:transform .2s;flex-shrink:0}
 .acc-toggle-h.open svg{transform:rotate(180deg)}
@@ -1648,8 +1657,20 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
         </h4>
         <div id="maAddBody">
-          <div class="fld"><label>Label</label><input type="text" id="maLabel" placeholder="Contoh: Juara 199"></div>
-          <div class="fld"><label>Alamat Email</label><input type="email" id="maEmail" placeholder="juara199@juaraind.com"></div>
+          <div class="fld">
+            <label>Alamat Email</label>
+            <div class="mail-account-email-grid">
+              <input type="text" id="maEmailLocal" placeholder="juara199" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Nama akun email" required>
+              <input type="text" class="mail-account-domain" value="@juaraind.com" aria-label="Domain email default" readonly>
+            </div>
+          </div>
+          <div class="mail-account-label-row">
+            <div class="fld"><label for="maLabel">Label</label><input type="text" id="maLabel" placeholder="Contoh: Juara 199"></div>
+            <label class="mail-label-from-email" for="maLabelFromEmail">
+              <input type="checkbox" id="maLabelFromEmail" checked>
+              <span>Nama Label Sesuai Email</span>
+            </label>
+          </div>
           <div class="fld"><label>Password Email (cPanel)</label>
             <div class="fld-pass-wrap">
               <input type="password" id="maPassword" placeholder="Password mailbox asli, bukan password login admin" autocomplete="off" name="mailbox_pw_no_autofill" data-lpignore="true" data-1p-ignore data-form-type="other" spellcheck="false">
@@ -2097,6 +2118,18 @@ function renderMailAccList(){
 
 $('#maSearch')?.addEventListener('input', renderMailAccList);
 
+function syncMailAccountLabelFromEmail(){
+  const checkbox=$('#maLabelFromEmail');
+  const label=$('#maLabel');
+  label.readOnly=checkbox.checked;
+  if(checkbox.checked)label.value=$('#maEmailLocal').value.trim().toLowerCase();
+}
+$('#maLabelFromEmail')?.addEventListener('change',syncMailAccountLabelFromEmail);
+$('#maEmailLocal')?.addEventListener('input',()=>{
+  if($('#maLabelFromEmail').checked)syncMailAccountLabelFromEmail();
+});
+syncMailAccountLabelFromEmail();
+
 async function updateMailAccountLabel(id){
   const account=MAIL_ACCOUNTS.find(a=>String(a.id)===String(id));
   if(!account)return;
@@ -2451,7 +2484,7 @@ async function deleteMailAccount(id){
 // Keyboard Access" diaktifkan di System Settings, jadi Tab dari field password
 // bisa "kabur" ke UI browser. Tambahan jaring pengaman: tekan Enter di salah
 // satu field akun langsung memicu Simpan Akun, tidak bergantung pada Tab/fokus.
-['maLabel','maEmail','maPassword'].forEach(id=>{
+['maLabel','maEmailLocal','maPassword'].forEach(id=>{
   $('#'+id)?.addEventListener('keydown', e=>{
     if(e.key==='Enter'){ e.preventDefault(); $('#btnMailAccAdd').click(); }
   });
@@ -2459,13 +2492,20 @@ async function deleteMailAccount(id){
 $('#btnMailAccAdd').addEventListener('click', async ()=>{
   // Password mailbox cPanel harus diisi terpisah; password login admin aplikasi
   // tidak digunakan untuk autentikasi IMAP/SMTP.
-  const label=$('#maLabel').value.trim().toLowerCase(), email=$('#maEmail').value.trim().toLowerCase(), password=$('#maPassword').value;
+  const localPart=$('#maEmailLocal').value.trim().toLowerCase();
+  const label=$('#maLabel').value.trim().toLowerCase();
+  const email=localPart?`${localPart}@juaraind.com`:'';
+  const password=$('#maPassword').value;
   const imap_host=$('#maImapHost').value.trim()||'toscana.id.rapidplex.com';
   const imap_port=parseInt($('#maImapPort').value)||993;
   const smtp_host=$('#maSmtpHost').value.trim()||'toscana.id.rapidplex.com';
   const smtp_port=parseInt($('#maSmtpPort').value)||465;
   $('#maErr').textContent='';
-  if(!email){ $('#maErr').textContent='Alamat email wajib diisi.'; return; }
+  if(!localPart){ $('#maErr').textContent='Nama akun email wajib diisi.'; return; }
+  if(!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(localPart) || localPart.startsWith('.') || localPart.endsWith('.') || localPart.includes('..')){
+    $('#maErr').textContent='Nama akun email tidak valid.'; return;
+  }
+  if(!label){ $('#maErr').textContent='Label wajib diisi atau aktifkan “Nama Label Sesuai Email”.'; return; }
   if(!password){ $('#maErr').textContent='Password mailbox (dari cPanel) wajib diisi.'; return; }
   const btn=$('#btnMailAccAdd'); const orig=btn.textContent; btn.disabled=true; btn.textContent='Memverifikasi ke server mail…';
   try{
@@ -2473,7 +2513,9 @@ $('#btnMailAccAdd').addEventListener('click', async ()=>{
     if(error)throw new Error(await fnErrorMessage(error,'Gagal memanggil layanan email'));
     if(data?.error)throw new Error(data.error);
     toast('Akun email ditambahkan ✓','ok');
-    $('#maLabel').value=''; $('#maEmail').value=''; $('#maPassword').value='';
+    $('#maLabel').value=''; $('#maEmailLocal').value=''; $('#maPassword').value='';
+    $('#maLabelFromEmail').checked=true;
+    syncMailAccountLabelFromEmail();
     loadMailAccounts();
   }catch(err){
     console.error(err);
