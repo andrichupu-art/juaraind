@@ -307,7 +307,7 @@ body{overflow-x:hidden}
 .mail-account-email-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .mail-account-domain{background:#f8fafc!important;color:var(--mut)!important}
 .mail-suggestion-wrap{position:relative;min-width:0}
-.mail-account-suggestions{position:absolute;z-index:90;top:calc(100% + 4px);left:0;width:100%;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 20px rgba(16,27,44,.12);overflow-y:auto;max-height:288px}
+.mail-account-suggestions{position:fixed;z-index:300;top:0;left:0;width:100%;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 20px rgba(16,27,44,.12);overflow-y:auto;max-height:288px}
 .mail-account-suggestion-option{width:100%;min-height:36px;display:flex;align-items:center;padding:8px 10px;border:0;border-bottom:1px solid var(--line);background:#fff;color:var(--ink);font:700 .82rem var(--mono);text-align:left;cursor:pointer}
 .mail-account-suggestion-option:last-child{border-bottom:0}
 .mail-account-suggestion-option:hover,.mail-account-suggestion-option.active{background:#f1f4f8;color:var(--navy)}
@@ -2159,6 +2159,36 @@ function closeMailAccountSuggestions(){
   MAIL_SUGGESTION_ACTIVE=-1;
 }
 
+function positionMailAccountSuggestions(){
+  const input=$('#maEmailLocal');
+  const popup=$('#maEmailSuggestions');
+  if(!input||!popup||popup.hidden)return;
+
+  if(popup.parentElement!==document.body)document.body.appendChild(popup);
+  const rect=input.getBoundingClientRect();
+  const viewportHeight=window.innerHeight;
+  const viewportWidth=window.innerWidth;
+  const gap=4;
+  const edge=8;
+  const below=Math.max(0,viewportHeight-rect.bottom-gap-edge);
+  const above=Math.max(0,rect.top-gap-edge);
+  const desiredHeight=Math.min(popup.scrollHeight,288);
+  const openAbove=below<desiredHeight&&above>below;
+  const available=openAbove?above:below;
+  const maxHeight=Math.max(0,Math.min(288,available));
+  const height=Math.min(desiredHeight,maxHeight);
+  const width=Math.min(rect.width,viewportWidth-edge*2);
+  const left=Math.max(edge,Math.min(rect.left,viewportWidth-width-edge));
+
+  popup.style.maxHeight=`${maxHeight}px`;
+  popup.style.width=`${width}px`;
+  popup.style.left=`${left}px`;
+  popup.style.top=`${openAbove?Math.max(edge,rect.top-height-gap):rect.bottom+gap}px`;
+}
+
+window.addEventListener('resize',positionMailAccountSuggestions);
+window.addEventListener('scroll',positionMailAccountSuggestions,true);
+
 function usedMailLocalParts(){
   const used=new Set();
   MAIL_ACCOUNTS.forEach(account=>{
@@ -2190,6 +2220,7 @@ function renderMailAccountSuggestions(){
   if(!MAIL_SUGGESTIONS.length){
     popup.innerHTML='<div class="mail-account-suggestion-empty">Tidak ada akun tersedia yang cocok.</div>';
     popup.hidden=false;
+    positionMailAccountSuggestions();
     input.setAttribute('aria-expanded','true');
     input.removeAttribute('aria-activedescendant');
     status.textContent='Tidak ada akun tersedia yang cocok.';
@@ -2197,6 +2228,7 @@ function renderMailAccountSuggestions(){
   }
 
   popup.hidden=false;
+  positionMailAccountSuggestions();
   input.setAttribute('aria-expanded','true');
   popup.innerHTML=MAIL_SUGGESTIONS.map((candidate,index)=>
     `<button type="button" tabindex="-1" class="mail-account-suggestion-option" role="option" id="maSuggestion${candidate.slice(-3)}" data-mail-suggestion="${candidate}" aria-selected="false">${candidate}</button>`
