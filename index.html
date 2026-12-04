@@ -1887,6 +1887,8 @@ let MAIL_WATCH_CHECKING=false;
 let MAIL_WATCH_REALTIME_CHANNEL=null, MAIL_WATCH_REALTIME_READY=false;
 let MAIL_SEARCH_TIMER=null;
 const MAIL_WATCH_INTERVAL_MS=15000;
+const MAIL_WATCH_RECONCILE_INTERVAL_MS=60000;
+let MAIL_WATCH_LAST_SYNC_AT=0;
 
 async function checkSession(){
   const {data:{session}}=await sb.auth.getSession();
@@ -2316,6 +2318,7 @@ async function syncMailUnreadStates(notify=false){
   const data=await invokeMailImap({action:'states'},{retry:false});
   for(const state of data?.states||[]) applyMailUnreadState(state,notify,false);
   MAIL_WATCH_BASELINED=true;
+  MAIL_WATCH_LAST_SYNC_AT=Date.now();
   renderMailAccList();
   updateMailAccDropdownBadges();
 }
@@ -2346,7 +2349,7 @@ async function checkMailNotifications(force=false){
     const workerResult=await sb.functions.invoke('email-poll-worker',{body:{force,active_account_id:MAIL_ACTIVE||''}});
     if(workerResult.error)console.warn('Worker polling gagal:',await fnErrorMessage(workerResult.error,'Gagal memanggil worker polling'));
 
-    if(!MAIL_WATCH_REALTIME_READY){
+    if(!MAIL_WATCH_REALTIME_READY || Date.now()-MAIL_WATCH_LAST_SYNC_AT>=MAIL_WATCH_RECONCILE_INTERVAL_MS){
       await syncMailUnreadStates(MAIL_WATCH_BASELINED);
     }
 
