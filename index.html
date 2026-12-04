@@ -2096,11 +2096,11 @@ async function probeLatestInbox(){
 // panggilan per hari ke server mail, sehingga login IMAP sering ditolak/ditutup
 // ("Unexpected close", 503). Sekarang:
 //  - akun yang dipantau (lonceng aktif) + akun yang sedang dibuka: tiap siklus (60 dtk)
-//  - akun lain (hanya untuk badge): tiap MAIL_WATCH_OTHER_INTERVAL_MS (10 menit)
+//  - akun lain (hanya untuk badge): tiap MAIL_WATCH_OTHER_INTERVAL_MS (3 menit)
 //  - paling banyak beberapa koneksi sekaligus, bukan semuanya serentak
 //  - tanpa retry otomatis untuk polling (siklus berikutnya otomatis mencoba lagi)
 //  - hanya satu tab yang polling (lihat pemilihan leader di bawah)
-const MAIL_WATCH_OTHER_INTERVAL_MS=600000;
+const MAIL_WATCH_OTHER_INTERVAL_MS=180000;
 const MAIL_WATCH_MAX_BACKOFF_MS=600000;
 const MAIL_WATCH_PRIORITY_CONCURRENCY=4, MAIL_WATCH_OTHER_CONCURRENCY=3;
 let MAIL_WATCH_LAST_CHECK=new Map();
@@ -2160,7 +2160,8 @@ function refreshMailLeadership(){
 // Akun yang gagal dicek tidak langsung dicoba lagi tiap menit (itu justru
 // menambah beban saat server mail sedang bermasalah). Untuk akun prioritas,
 // intervalnya berlipat 2x tiap kegagalan beruntun sampai maksimal 10 menit;
-// akun non-prioritas sudah 10 menit. Kembali normal setelah satu kali sukses.
+// akun non-prioritas awalnya 3 menit, lalu backoff progresif hingga maksimal
+// 10 menit. Kembali normal setelah satu kali sukses.
 function mailWatchInterval(a){
   const base=(a.watch_notif||a.id===MAIL_ACTIVE)?MAIL_WATCH_INTERVAL_MS:MAIL_WATCH_OTHER_INTERVAL_MS;
   const failures=MAIL_WATCH_FAILURES.get(a.id)||0;
@@ -2175,8 +2176,8 @@ async function runLimited(items, limit, worker){
   await Promise.all(runners);
 }
 
-async function checkMailNotifications(){
-  if(!isMailLeader() || MAIL_WATCH_CHECKING || document.hidden || !document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length)return;
+async function checkMailNotifications(force=false){
+  if((!force && !isMailLeader()) || MAIL_WATCH_CHECKING || document.hidden || !document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length)return;
   MAIL_WATCH_CHECKING=true;
   try{
     const isFirstRun=!MAIL_WATCH_BASELINED;
@@ -2186,16 +2187,16 @@ async function checkMailNotifications(){
     // Toleransi 5 dtk supaya akun tidak "terlewat" satu siklus karena selisih waktu kecil.
     const isDue=a=>isFirstRun || !MAIL_WATCH_LAST_CHECK.has(a.id) ||
       now-MAIL_WATCH_LAST_CHECK.get(a.id) >= mailWatchInterval(a)-5000;
-    const dueAccounts=MAIL_ACCOUNTS.filter(isDue);
+    const dueAccounts=force ? MAIL_ACCOUNTS : MAIL_ACCOUNTS.filter(isDue);
     const priorityAccounts=dueAccounts.filter(isPriority);
     const otherAccounts=dueAccounts.filter(a=>!isPriority(a));
 
     const checkOne=async a=>{
       // Dicatat sebelum memanggil: akun yang gagal tidak dicoba terus tiap siklus,
       // tapi menunggu jadwalnya sendiri.
-      // Pada pemeriksaan pertama, jadwal akun non-prioritas disebar ke 5 siklus
+      // Pada pemeriksaan pertama, jadwal akun non-prioritas disebar ke 3 siklus
       // berbeda supaya tidak semuanya jatuh tempo (dan menyerbu server) bersamaan.
-      const stagger=(isFirstRun && !isPriority(a)) ? (MAIL_ACCOUNTS.indexOf(a)%5)*MAIL_WATCH_INTERVAL_MS : 0;
+      const stagger=!force && isFirstRun && !isPriority(a) ? (MAIL_ACCOUNTS.indexOf(a)%3)*MAIL_WATCH_INTERVAL_MS : 0;
       MAIL_WATCH_LAST_CHECK.set(a.id,Date.now()-stagger);
       try{
         const data=await invokeMailImap({action:'unseen',account_id:a.id,folder:'INBOX'},{retry:false});
@@ -2860,7 +2861,15 @@ $('#mailAcc').addEventListener('change', ()=>{
     if(accountId===MAIL_ACTIVE)loadMailList(accountId, MAIL_FOLDER,1);
   });
 });
-$('#btnMailRefresh').addEventListener('click', ()=>loadMailList(MAIL_ACTIVE,MAIL_FOLDER,MAIL_PAGE));
+$('#btnMailRefresh').addEventListener('click', async ()=>{
+  // Refresh manual wajib segera memeriksa seluruh akun untuk memperbarui badge,
+  // bukan sekadar memuat ulang daftar akun yang sedang dibuka.
+  writeMailLeader();
+  await Promise.all([
+    loadMailList(MAIL_ACTIVE,MAIL_FOLDER,MAIL_PAGE),
+    checkMailNotifications(true)
+  ]);
+});
 
 $('#btnMailAccounts').addEventListener('click', ()=>{
   const s=$('#maSearch'); if(s)s.value='';
