@@ -3026,7 +3026,7 @@ function renderUsageState(data, clientError=''){
   state.replaceChildren();
   state.className='usage-state';
   if(!data?.configured){
-    state.textContent='Belum dikonfigurasi. Admin perlu menambahkan secret SUPABASE_MANAGEMENT_API_TOKEN di Supabase Project Settings → Edge Functions → Secrets. Jangan masukkan token di aplikasi ini.';
+    state.textContent='Belum dikonfigurasi. Admin perlu menambahkan secret MANAGEMENT_API_TOKEN di Supabase Project Settings → Edge Functions → Secrets. Jangan masukkan token di aplikasi ini.';
     if(data?.stale)state.textContent+=' Snapshot yang tersimpan adalah data lama dan tidak diperbarui.';
     const dashboard=data?.dashboardUrl;
     try{

@@ -196,7 +196,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Gagal memuat data monitoring.' }, 500);
   }
 
-  const token = Deno.env.get('SUPABASE_MANAGEMENT_API_TOKEN');
+  const token = Deno.env.get('MANAGEMENT_API_TOKEN');
   if (!token) {
     return jsonResponse(toResponse(rows, { configured: false, stale: rows.length > 0 }));
   }

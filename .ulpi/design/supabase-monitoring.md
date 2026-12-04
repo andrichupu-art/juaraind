@@ -14,7 +14,7 @@ An authenticated Juara administrator wants to check the project's Free-plan usag
 
 - Add a `Monitoring Supabase` section in the existing gear/settings modal, preserving account management behavior.
 - Fetch actual provider usage through a new admin-authenticated Edge Function that proxies the Supabase Management API.
-- Require the server secret `SUPABASE_MANAGEMENT_API_TOKEN`. Never accept or return this token from the browser.
+- Require the server secret `MANAGEMENT_API_TOKEN`. Never accept or return this token from the browser.
 - Show supported current usage, plan quota, remaining amount, and percentage only when returned by the provider/API. If exact quota is not available, mark it as unavailable instead of deriving or fabricating it.
 - Include a compact per-service trend sourced from stored snapshots; label sampling cadence and timestamp. Store only usage metadata, never email content or credentials.
 - Include a provider Dashboard link for logs/metrics that the Management API does not expose.
@@ -118,7 +118,7 @@ interface UsageSnapshot {
 - Persist deduplicated usage snapshots only when values change or at a conservative manual sample cadence; cap retained history.
 - Protect any snapshot table with RLS restricted to admin claims. Do not expose a Management API token, service-role key, raw provider payload, project secrets, or logs containing credentials.
 - Update service-worker cache version with the UI.
-- Required server setup: configure `SUPABASE_MANAGEMENT_API_TOKEN` as a Supabase secret. If unavailable, the UI must show `Belum dikonfigurasi`.
+- Required server setup: configure `MANAGEMENT_API_TOKEN` as a Supabase secret. If unavailable, the UI must show `Belum dikonfigurasi`.
 - Deployment of an Edge Function and frontend may be separate. Report clearly which pieces were deployed and which require the user to configure a secret.
 
 ## Acceptance criteria
