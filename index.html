@@ -306,6 +306,7 @@ body{overflow-x:hidden}
 .mail-acc-empty{color:var(--mut);font-size:.82rem;text-align:center;padding:20px 4px}
 .mail-account-email-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .mail-account-domain{background:#f8fafc!important;color:var(--mut)!important}
+.mail-account-label-input[readonly]{background:#f5f6f8;color:var(--mut);cursor:default}
 .mail-account-label-row{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:12px}
 .mail-account-label-row .fld{min-width:0}
 .mail-label-from-email{display:flex;align-items:center;gap:9px;color:var(--mut);font:700 .78rem var(--body);cursor:pointer}
@@ -1661,11 +1662,11 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
             <label>Alamat Email</label>
             <div class="mail-account-email-grid">
               <input type="text" id="maEmailLocal" placeholder="juara199" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Nama akun email" required>
-              <input type="text" class="mail-account-domain" value="@juaraind.com" aria-label="Domain email default" readonly>
+              <input type="text" class="mail-account-domain" value="@juaraind.com" aria-label="Domain email default" tabindex="-1" readonly>
             </div>
           </div>
           <div class="mail-account-label-row">
-            <div class="fld"><label for="maLabel">Label</label><input type="text" id="maLabel" placeholder="Contoh: Juara 199"></div>
+            <div class="fld"><label for="maLabel">Label</label><input type="text" class="mail-account-label-input" id="maLabel" placeholder="Contoh: Juara 199"></div>
             <label class="mail-label-from-email" for="maLabelFromEmail">
               <input type="checkbox" id="maLabelFromEmail" checked>
               <span>Nama Label Sesuai Email</span>
