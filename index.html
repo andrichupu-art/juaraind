@@ -391,6 +391,7 @@ body{overflow-x:hidden}
   color:var(--navy);
 }
 .mail-acc-advanced-toggle svg{width:14px;height:14px}
+.mail-acc-advanced-toggle[hidden]{display:none}
 .mail-server-settings[hidden]{display:none}
 #mailAccModal .box-body{
   display:flex;
@@ -416,6 +417,118 @@ body{overflow-x:hidden}
   background:#fff;
   position:relative;
   z-index:2;
+}
+.mail-settings-tabs{
+  display:flex;
+  gap:4px;
+  flex:0 0 auto;
+  padding:0 0 12px;
+  border-bottom:1px solid var(--line);
+}
+.mail-settings-tab{
+  min-height:44px;
+  flex:1;
+  border:0;
+  border-bottom:2px solid transparent;
+  padding:8px 12px;
+  background:transparent;
+  color:var(--mut);
+  font:700 .82rem var(--body);
+  cursor:pointer;
+}
+.mail-settings-tab[aria-selected="true"]{
+  color:var(--navy);
+  border-bottom-color:var(--gold);
+}
+.mail-settings-tab:focus-visible,#btnUsageRefresh:focus-visible{
+  outline:3px solid #2E9BD6;
+  outline-offset:2px;
+}
+#mailAccView{
+  flex:1;
+  min-height:0;
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+}
+#mailAccView[hidden],#supabaseUsageView[hidden]{display:none}
+#mailAccView > .box-sec:first-child{
+  flex:1;
+  min-height:0;
+  display:flex;
+  flex-direction:column;
+}
+#mailAccView > .box-sec:first-child .mail-acc-scroll{
+  flex:1;
+  min-height:120px;
+  max-height:none;
+}
+#supabaseUsageView{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  padding:16px 2px 4px;
+}
+.usage-summary{
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:space-between;
+  gap:8px 20px;
+  padding:0 0 12px;
+  border-bottom:1px solid var(--line);
+  color:var(--mut);
+  font:600 .76rem var(--body);
+}
+.usage-summary strong{color:var(--ink);font-weight:700}
+.usage-state{
+  margin:12px 0;
+  padding:10px 12px;
+  border-left:3px solid var(--gold);
+  background:#FFF7E3;
+  color:var(--ink);
+  font:600 .78rem/1.5 var(--body);
+}
+.usage-state.error{border-left-color:var(--red);background:#FDEEEE}
+.usage-table{width:100%;border-collapse:collapse;table-layout:fixed;margin:8px 0 0}
+.usage-table th,.usage-table td{
+  padding:11px 8px;
+  border-bottom:1px solid var(--line);
+  text-align:left;
+  vertical-align:top;
+  overflow-wrap:anywhere;
+  font-size:.78rem;
+}
+.usage-table thead th{color:var(--mut);font-size:.68rem;text-transform:uppercase;letter-spacing:.04em}
+.usage-table tbody th{color:var(--ink);font-weight:700}
+.usage-table td{color:var(--ink)}
+.usage-value{font:700 .78rem var(--mono);font-variant-numeric:tabular-nums}
+.usage-muted{color:var(--mut)!important;font-size:.72rem!important}
+.usage-section-title{margin:18px 0 6px;color:var(--ink);font:700 .82rem var(--body)}
+.usage-trends{list-style:none;padding:0;margin:0}
+.usage-trends li{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line);font-size:.76rem}
+.usage-trends li span:first-child{color:var(--ink);font-weight:700}
+.usage-trends li span:last-child{color:var(--mut);text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+.usage-note{margin:12px 0;color:var(--mut);font:600 .73rem/1.5 var(--body)}
+.usage-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:18px}
+.usage-dashboard{color:var(--navy);font:700 .75rem var(--body);text-decoration:underline;text-underline-offset:3px}
+.usage-actions .btn{min-width:132px;justify-content:center;min-height:44px}
+.usage-skeleton{height:44px;margin:9px 0;border-bottom:1px solid var(--line);background:linear-gradient(90deg,#f1f4f8 25%,#fff 50%,#f1f4f8 75%);background-size:200% 100%;animation:usage-shimmer 1.2s ease-in-out infinite}
+@keyframes usage-shimmer{to{background-position:-200% 0}}
+@media(prefers-reduced-motion:reduce){.usage-skeleton{animation:none}}
+@media(max-width:520px){
+  #mailAccModal .box-body{padding-left:14px;padding-right:14px}
+  .mail-settings-tab{padding:8px 5px;font-size:.75rem}
+  .usage-table thead{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  .usage-table,.usage-table tbody{display:block;width:100%}
+  .usage-table tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:3px 12px;padding:10px 0;border-bottom:1px solid var(--line)}
+  .usage-table th,.usage-table td{display:block;padding:2px 0;border:0}
+  .usage-table tbody th{grid-column:1/-1}
+  .usage-table td::before{display:block;margin-bottom:3px;color:var(--mut);font:700 .62rem var(--body);text-transform:uppercase;letter-spacing:.04em}
+  .usage-table td:nth-child(2)::before{content:"Penggunaan"}
+  .usage-table td:nth-child(3)::before{content:"Kuota"}
+  .usage-table td:nth-child(4)::before{content:"Sisa"}
+  .usage-actions{align-items:stretch;flex-direction:column-reverse}
+  .usage-actions .btn{width:100%}
 }
 /* ============ TOAST ============ */
 #toastWrap{position:fixed;bottom:20px;right:20px;z-index:400;display:flex;flex-direction:column;gap:8px}
@@ -1499,7 +1612,7 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
 <div class="modal" id="mailAccModal">
   <div class="box" style="max-width:560px">
     <div class="box-h">
-      <div style="min-width:0"><h3>⚙ Kelola Akun Email</h3><p>IMAP/SMTP — toscana.id.rapidplex.com</p></div>
+      <div style="min-width:0"><h3 id="mailSettingsTitle">⚙ Pengaturan</h3><p id="mailSettingsDescription">Akun email dan penggunaan Supabase</p></div>
       <div class="mail-acc-head-actions">
         <button type="button" class="mail-acc-advanced-toggle" id="btnMailAccAdvanced" title="Tampilkan pengaturan server" aria-label="Tampilkan pengaturan server" aria-expanded="false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
@@ -1508,6 +1621,11 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
       </div>
     </div>
     <div class="box-body">
+      <div class="mail-settings-tabs" role="tablist" aria-label="Pengaturan">
+        <button type="button" class="mail-settings-tab" id="tabMailAccounts" role="tab" aria-selected="true" aria-controls="mailAccView">Akun Email</button>
+        <button type="button" class="mail-settings-tab" id="tabSupabaseUsage" role="tab" aria-selected="false" aria-controls="supabaseUsageView" tabindex="-1">Monitoring Supabase</button>
+      </div>
+      <div id="mailAccView" role="tabpanel" aria-labelledby="tabMailAccounts">
       <div class="box-sec">
         <h4 style="justify-content:space-between">
           <span style="display:flex;align-items:center;gap:8px">📋 Akun Terdaftar</span>
@@ -1547,6 +1665,22 @@ a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,te
           <p class="err-txt" id="maErr"></p>
         </div>
       </div>
+      </div>
+      <section id="supabaseUsageView" role="tabpanel" aria-labelledby="tabSupabaseUsage" hidden>
+        <div class="usage-summary">
+          <span>Periode tagihan: <strong>tidak tersedia dari API</strong></span>
+          <span>Sumber: <strong>Management API · interval harian</strong></span>
+          <span id="usageUpdatedAt">Belum diperbarui</span>
+        </div>
+        <div id="usageState" class="usage-state" aria-live="polite"></div>
+        <div id="usageTableContainer"></div>
+        <div id="usageTrendContainer"></div>
+        <p class="usage-note">Kuota, sisa, dan batas paket tidak disediakan oleh endpoint Management API yang tersedia. Nilai pemakaian di atas adalah jumlah permintaan layanan pada interval harian, bukan pemakaian atau batas penagihan.</p>
+        <div class="usage-actions">
+          <a id="usageDashboardLink" class="usage-dashboard" href="https://supabase.com/dashboard" target="_blank" rel="noopener noreferrer">Logs &amp; metrics di Dashboard Supabase ↗</a>
+          <button type="button" class="btn b-pri" id="btnUsageRefresh">Muat ulang</button>
+        </div>
+      </section>
     </div>
   </div>
 </div>
@@ -2857,8 +2991,225 @@ $('#btnMailAccounts').addEventListener('click', ()=>{
   const s=$('#maSearch'); if(s)s.value='';
   renderMailAccList();
   $('#mailAccModal').classList.add('show');
+  setMailSettingsTab('accounts');
 });
 $('#btnCloseMailAcc').addEventListener('click', ()=>$('#mailAccModal').classList.remove('show'));
+
+let supabaseUsageData=null;
+let supabaseUsageLoaded=false;
+let supabaseUsageLoading=false;
+const usageServiceNames={auth:'Auth',realtime:'Realtime',rest:'REST API',storage:'Storage'};
+function usageNumber(value){
+  return value!==null&&value!==undefined&&value!==''&&Number.isFinite(Number(value))?new Intl.NumberFormat('id-ID',{maximumFractionDigits:0}).format(Number(value)):'—';
+}
+function usageDate(value){
+  if(!value)return '—';
+  const date=new Date(value);
+  return Number.isNaN(date.getTime())?'—':new Intl.DateTimeFormat('id-ID',{dateStyle:'medium',timeStyle:'short'}).format(date);
+}
+function setUsageLoading(loading){
+  supabaseUsageLoading=loading;
+  const button=$('#btnUsageRefresh');
+  if(button){
+    button.disabled=loading;
+    button.setAttribute('aria-busy',String(loading));
+    button.textContent=loading?'Memuat…':'Muat ulang';
+  }
+  if(loading){
+    $('#usageState').className='usage-state';
+    $('#usageState').textContent='Memuat penggunaan Supabase…';
+    $('#usageTableContainer').innerHTML='<div class="usage-skeleton" aria-hidden="true"></div><div class="usage-skeleton" aria-hidden="true"></div><div class="usage-skeleton" aria-hidden="true"></div>';
+  }
+}
+function renderUsageState(data, clientError=''){
+  const state=$('#usageState');
+  state.replaceChildren();
+  state.className='usage-state';
+  if(!data?.configured){
+    state.textContent='Belum dikonfigurasi. Admin perlu menambahkan secret SUPABASE_MANAGEMENT_API_TOKEN di Supabase Project Settings → Edge Functions → Secrets. Jangan masukkan token di aplikasi ini.';
+    if(data?.stale)state.textContent+=' Snapshot yang tersimpan adalah data lama dan tidak diperbarui.';
+    const dashboard=data?.dashboardUrl;
+    try{
+      const url=new URL(dashboard);
+      const ref=url.pathname.split('/')[3];
+      if(url.hostname==='supabase.com'&&/^[a-z]{20}$/.test(ref||'')){
+        const link=document.createElement('a');
+        link.href=`https://supabase.com/dashboard/project/${ref}/settings/functions`;
+        link.target='_blank';link.rel='noopener noreferrer';
+        link.textContent=' Buka pengaturan secret ↗';
+        state.append(link);
+      }
+    }catch{}
+    return;
+  }
+  const messages={
+    provider_auth:'Token Management API ditolak atau kedaluwarsa. Periksa secret di Supabase Project Settings.',
+    rate_limited:'Management API membatasi permintaan. Tunggu beberapa saat sebelum mencoba lagi.',
+    provider_unavailable:'Gagal memuat data dari Management API. Coba lagi nanti.',
+    snapshot_write_failed:'Data terbaru diterima, tetapi snapshot trend gagal disimpan.',
+  };
+  if(clientError||data.error){
+    state.classList.add('error');
+    state.textContent=clientError||messages[data.error]||'Gagal memuat data monitoring.';
+    if(data.stale)state.textContent+=' Menampilkan sampel terakhir yang tersimpan (stale).';
+    if(!data.metrics?.length)state.textContent+=' Belum ada sampel tersimpan.';
+    return;
+  }
+  if(data.stale)state.textContent='Menampilkan sampel terakhir yang tersimpan (stale).';
+  else if(!data.metrics?.length)state.textContent='Belum ada data penggunaan yang didukung oleh Management API.';
+  else state.textContent='Terhubung. Kuota paket tidak tersedia dari endpoint ini; jumlah permintaan ditampilkan per layanan.';
+}
+function renderUsageMetrics(data){
+  const container=$('#usageTableContainer');
+  container.replaceChildren();
+  const metrics=Array.isArray(data?.metrics)?data.metrics:[];
+  if(!metrics.length)return;
+  const byKey=new Map(metrics.map(metric=>[metric.key,metric]));
+  const table=document.createElement('table');
+  table.className='usage-table';
+  table.innerHTML='<thead><tr><th scope="col">Layanan</th><th scope="col">Penggunaan</th><th scope="col">Kuota</th><th scope="col">Sisa</th></tr></thead>';
+  const tbody=document.createElement('tbody');
+  for(const key of Object.keys(usageServiceNames)){
+    const metric=byKey.get(key);
+    const tr=document.createElement('tr');
+    const service=document.createElement('th');
+    service.scope='row';service.textContent=metric?.label||usageServiceNames[key]||'Layanan';
+    const used=document.createElement('td');
+    if(metric){
+      const value=document.createElement('span');
+      value.className='usage-value';value.textContent=usageNumber(metric.used);
+      used.append(value);
+    }else{
+      used.textContent='Tidak tersedia';
+      used.className='usage-muted';
+    }
+    const quota=document.createElement('td');
+    const remaining=document.createElement('td');
+    if(metric&&metric.quota!==null&&metric.quota!==undefined&&Number.isFinite(Number(metric.quota))&&Number(metric.quota)>=0){
+      quota.textContent=`${usageNumber(metric.quota)} ${metric.unit||''}`.trim();
+      remaining.textContent=metric.remaining!==null&&metric.remaining!==undefined&&Number.isFinite(Number(metric.remaining))?`${usageNumber(metric.remaining)} ${metric.unit||''}`.trim():'—';
+      if(metric.percentage!==null&&metric.percentage!==undefined&&Number.isFinite(Number(metric.percentage))){
+        const progress=document.createElement('progress');
+        progress.max=100;progress.value=Math.max(0,Math.min(100,Number(metric.percentage)));
+        progress.setAttribute('aria-label',`Penggunaan kuota ${service.textContent}`);
+        progress.setAttribute('aria-valuetext',`${usageNumber(metric.percentage)} persen`);
+        used.append(document.createElement('br'),progress);
+        const status=document.createElement('span');
+        status.className='usage-muted';
+        status.textContent=Number(metric.percentage)>=90?'Kritis':Number(metric.percentage)>=75?'Mendekati kuota':'Dalam batas';
+        used.append(document.createElement('br'),status);
+      }
+    }else{
+      quota.textContent='Tidak tersedia';
+      quota.className='usage-muted';
+      remaining.textContent='—';
+      remaining.className='usage-muted';
+    }
+    if(metric){
+      const unit=document.createElement('span');
+      unit.className='usage-muted';
+      unit.textContent=` ${metric.unit||''} · ${usageDate(metric.observedAt)}`;
+      used.append(unit);
+    }
+    tr.append(service,used,quota,remaining);
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  container.append(table);
+}
+function renderUsageTrends(data){
+  const container=$('#usageTrendContainer');
+  container.replaceChildren();
+  const history=Array.isArray(data?.history)?data.history:[];
+  const grouped=new Map();
+  history.forEach(sample=>{
+    if(!sample||!usageServiceNames[sample.key]||!Number.isFinite(Number(sample.used)))return;
+    const list=grouped.get(sample.key)||[];
+    list.push(sample);
+    grouped.set(sample.key,list);
+  });
+  const trends=[...grouped.entries()].filter(([,samples])=>samples.length>=2);
+  const title=document.createElement('h4');
+  title.className='usage-section-title';
+  title.textContent='Trend layanan · sampel manual';
+  container.append(title);
+  if(!trends.length){
+    const note=document.createElement('p');
+    note.className='usage-note';
+    note.textContent='Trend dimulai setelah tersedia minimal dua snapshot yang berhasil.';
+    container.append(note);
+    return;
+  }
+  const list=document.createElement('ul');
+  list.className='usage-trends';
+  trends.forEach(([key,samples])=>{
+    samples.sort((a,b)=>new Date(a.observedAt)-new Date(b.observedAt));
+    const first=samples[0],last=samples[samples.length-1];
+    const change=Number(last.used)-Number(first.used);
+    const changeLabel=change>0?`naik ${usageNumber(change)}`:change<0?`turun ${usageNumber(Math.abs(change))}`:'tetap';
+    const item=document.createElement('li');
+    const label=document.createElement('span');
+    label.textContent=usageServiceNames[key];
+    const detail=document.createElement('span');
+    detail.textContent=`${usageNumber(first.used)} → ${usageNumber(last.used)} (${changeLabel}) · ${usageDate(last.observedAt)}`;
+    item.append(label,detail);
+    list.append(item);
+  });
+  container.append(list);
+}
+function renderSupabaseUsage(data,clientError=''){
+  if(clientError&&data)data={...data,stale:true};
+  supabaseUsageData=data;
+  $('#usageUpdatedAt').textContent=data?.fetchedAt?`Pembaruan: ${usageDate(data.fetchedAt)}`:'Belum diperbarui';
+  const dashboard=$('#usageDashboardLink');
+  try{
+    const url=new URL(data?.dashboardUrl);
+    if(url.hostname==='supabase.com'&&/^\/dashboard\/project\/[a-z]{20}$/.test(url.pathname))dashboard.href=url.href;
+  }catch{}
+  renderUsageState(data,clientError);
+  renderUsageMetrics(data);
+  renderUsageTrends(data);
+}
+async function loadSupabaseUsage(){
+  if(supabaseUsageLoading)return;
+  setUsageLoading(true);
+  try{
+    const {data,error}=await sb.functions.invoke('supabase-usage-monitor',{body:{}});
+    if(error){
+      const status=error.context?.status;
+      const message=status===401||status===403?'Sesi berakhir atau akses admin tidak tersedia. Login ulang dan coba kembali.':
+        (!navigator.onLine?'Offline. Periksa koneksi internet lalu coba lagi.':'Gagal memuat data monitoring. Coba lagi.');
+      renderSupabaseUsage(supabaseUsageData||{configured:true,stale:true,metrics:[],history:[]},message);
+    }else{
+      renderSupabaseUsage(data);
+    }
+  }catch{
+    renderSupabaseUsage(supabaseUsageData||{configured:true,stale:true,metrics:[],history:[]},
+      !navigator.onLine?'Offline. Periksa koneksi internet lalu coba lagi.':'Gagal memuat data monitoring. Coba lagi.');
+  }finally{
+    supabaseUsageLoaded=true;
+    setUsageLoading(false);
+  }
+}
+function setMailSettingsTab(tab){
+  const monitoring=tab==='usage';
+  $('#tabMailAccounts').setAttribute('aria-selected',String(!monitoring));
+  $('#tabMailAccounts').tabIndex=monitoring?-1:0;
+  $('#tabSupabaseUsage').setAttribute('aria-selected',String(monitoring));
+  $('#tabSupabaseUsage').tabIndex=monitoring?0:-1;
+  $('#mailAccView').hidden=monitoring;
+  $('#supabaseUsageView').hidden=!monitoring;
+  $('#mailSettingsTitle').textContent=monitoring?'Monitoring Supabase':'⚙ Pengaturan';
+  $('#mailSettingsDescription').textContent=monitoring?'Pemakaian layanan dan tren snapshot':'Akun email dan penggunaan Supabase';
+  $('#btnMailAccAdvanced').hidden=monitoring;
+  if(monitoring&&!supabaseUsageLoaded)loadSupabaseUsage();
+}
+$('#tabMailAccounts').addEventListener('click',()=>setMailSettingsTab('accounts'));
+$('#tabSupabaseUsage').addEventListener('click',()=>setMailSettingsTab('usage'));
+$('#btnUsageRefresh').addEventListener('click',loadSupabaseUsage);
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&$('#mailAccModal').classList.contains('show'))$('#mailAccModal').classList.remove('show');
+});
 // FIX: sebelumnya modal ini tertutup sendiri kalau user mengklik-drag untuk
 // menyeleksi/mengoreksi teks di dalam field (misal membetulkan password yang
 // salah) lalu tanpa sengaja melepas klik (mouseup) di luar kotak popup, di area
