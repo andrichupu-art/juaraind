@@ -74,7 +74,7 @@ Deno.serve(async (req: Request) => {
     }).eq('account_id', activeAccountId);
   }
 
-  const limitRaw = force ? 20 : 4;
+  const limitRaw = 20;
   const { data: accounts, error: claimError } = await admin.rpc('claim_email_poll_accounts', {
     p_limit: limitRaw,
     p_force: force,

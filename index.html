@@ -1886,7 +1886,7 @@ let MAIL_WATCH_UNSEEN=new Map(), MAIL_WATCH_BASELINE=new Map(), MAIL_WATCH_TIMER
 let MAIL_WATCH_CHECKING=false;
 let MAIL_WATCH_REALTIME_CHANNEL=null, MAIL_WATCH_REALTIME_READY=false;
 let MAIL_SEARCH_TIMER=null;
-const MAIL_WATCH_INTERVAL_MS=60000;
+const MAIL_WATCH_INTERVAL_MS=15000;
 
 async function checkSession(){
   const {data:{session}}=await sb.auth.getSession();

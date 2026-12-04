@@ -30,7 +30,7 @@ jobs:
 
       - name: Deploy functions
         run: |
-          for fn in email-accounts email-imap email-send; do
+          for fn in email-accounts email-imap email-send email-poll-worker; do
             echo "Deploying $fn..."
             supabase functions deploy "$fn" --project-ref lbnsteamnwxietquhmvn --use-api --yes
           done
