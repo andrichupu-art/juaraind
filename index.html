@@ -2021,7 +2021,7 @@ function folderIcon(name){
   return '<svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>';
 }
 
-async function loadMailAccounts(){
+async function loadMailAccounts({deferMailboxLoad=false}={}){
   MAIL_ACCOUNTS_READY=false;
   $('#mailList').innerHTML='<div class="mail-empty">Memuat akun…</div>';
   try{
@@ -2054,10 +2054,13 @@ async function loadMailAccounts(){
     MAIL_ACTIVE=MAIL_ACCOUNTS[0].id;
     MAIL_INBOX_TOTAL=null; MAIL_INBOX_PROBE_COUNT=0;
     $('#mailAcc').value=MAIL_ACTIVE; ensureCsel($('#mailAcc'));
-    // FIX: folder dan daftar email dijalankan paralel (bukan berurutan) supaya
-    // total waktu tunggu tidak dobel; di-await di sini supaya pemanggil (mis.
-    // overlay loading awal) tahu persis kapan semuanya benar-benar siap.
-    await Promise.all([loadMailFolders(), loadMailList()]);
+    const accountId=MAIL_ACTIVE;
+    if(deferMailboxLoad){
+      void loadMailFolders(accountId);
+      void loadMailList(accountId,'INBOX',1);
+    }else{
+      await Promise.all([loadMailFolders(accountId), loadMailList(accountId,'INBOX',1)]);
+    }
   }else{
     $('#mailList').innerHTML='<div class="mail-empty">Belum ada akun email.<br>Klik "⚙ Kelola Akun" untuk menambahkan.</div>';
   }
@@ -2073,7 +2076,10 @@ async function initMailPanel(){
   $('#mailShellLoading').style.display='flex';
   $('#mailShell').style.display='none';
   try{
-    await loadMailAccounts();
+    // Reveal the mail UI as soon as the account list is ready. Folder discovery
+    // and mailbox listing can be slow IMAP operations, so they run in the
+    // background and use the inline loading/error states in their own panels.
+    await loadMailAccounts({deferMailboxLoad:true});
   }catch(err){
     console.error(err);
   }finally{
