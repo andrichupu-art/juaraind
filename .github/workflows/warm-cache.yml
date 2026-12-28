@@ -28,6 +28,16 @@ on:
         required: false
         default: 'false'
         type: string
+      bodies_only:
+        description: 'Hanya hangatkan cache ISI 10 email teratas INBOX per akun (true/false)'
+        required: false
+        default: 'false'
+        type: string
+      include_bodies:
+        description: 'Sekalian hangatkan cache isi saat warming daftar (true/false)'
+        required: false
+        default: 'false'
+        type: string
 
 jobs:
   warm:
@@ -85,16 +95,20 @@ jobs:
           LIMIT='${{ inputs.limit }}'
           FORCE='${{ inputs.force }}'
           FOLDERS_ONLY='${{ inputs.folders_only }}'
+          BODIES_ONLY='${{ inputs.bodies_only }}'
+          INCLUDE_BODIES='${{ inputs.include_bodies }}'
           if [ "$FORCE" = "true" ]; then FORCE_JSON=true; else FORCE_JSON=false; fi
           if [ "$FOLDERS_ONLY" = "true" ]; then FOLDERS_JSON=true; else FOLDERS_JSON=false; fi
-          echo "Memanggil email-cache-warm offset=$OFFSET limit=$LIMIT force=$FORCE folders_only=$FOLDERS_ONLY ..."
+          if [ "$BODIES_ONLY" = "true" ]; then BODIES_JSON=true; else BODIES_JSON=false; fi
+          if [ "$INCLUDE_BODIES" = "true" ]; then INCLUDE_BODIES_JSON=true; else INCLUDE_BODIES_JSON=false; fi
+          echo "Memanggil email-cache-warm offset=$OFFSET limit=$LIMIT force=$FORCE folders_only=$FOLDERS_ONLY bodies_only=$BODIES_ONLY include_bodies=$INCLUDE_BODIES ..."
           curl -sS -m 290 -X POST \
             "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-cache-warm" \
             -H "Authorization: Bearer $SERVICE_KEY" \
-            -H "apikey: $SERVICE_KEY" \
             -H "Content-Type: application/json" \
-            -d "{\"offset\": $OFFSET, \"limit\": $LIMIT, \"force\": $FORCE_JSON, \"folders_only\": $FOLDERS_JSON}" \
+            -H "apikey: $SERVICE_KEY" \
+            -d "{\"offset\": $OFFSET, \"limit\": $LIMIT, \"force\": $FORCE_JSON, \"folders_only\": $FOLDERS_JSON, \"bodies_only\": $BODIES_JSON, \"include_bodies\": $INCLUDE_BODIES_JSON}" \
             | tee /tmp/warm-result.json
           echo ""
           echo "=== Ringkasan batch ==="
-          python3 -c "import json; d=json.load(open('/tmp/warm-result.json')); print({k: d.get(k) for k in ['offset','processed','folders_only','warmed','skipped_fresh','failed','total_accounts','next_offset','done']})"
+          python3 -c "import json; d=json.load(open('/tmp/warm-result.json')); print({k: d.get(k) for k in ['offset','processed','folders_only','bodies_only','warmed','skipped_fresh','bodies_warmed','bodies_skipped','failed','total_accounts','next_offset','done']})"
