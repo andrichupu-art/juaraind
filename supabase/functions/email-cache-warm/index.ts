@@ -11,11 +11,24 @@
 // panggilan (default 25 akun, konkurensi 3 koneksi IMAP) dan mengembalikan
 // offset batch berikutnya; pemanggil memanggilnya berulang sampai selesai.
 //
-// Body: { offset?: number, limit?: number, force?: boolean, folders_only?: boolean }
+// Batas runtime Supabase Edge Functions (plan gratis: CPU 50 ms, wall-clock
+// 60 dtk, memori isolate 256 MB) membuat batch bodies_only yang berat mati
+// dengan WORKER_RESOURCE_LIMIT (HTTP 546) di tengah jalan. Karena itu fungsi
+// ini memasang deadline internal: pekerjaan berhenti bersih sebelum batas
+// wall-clock tercapai dan mengembalikan next_offset untuk dilanjutkan
+// pemanggil, alih-alih mati di tengah batch. Mode bodies juga dijalankan
+// sekuensial (konkurensi 1) dengan batas jumlah pesan per akun supaya
+// memori dan CPU per request tetap kecil.
+//
+// Body: { offset?: number, limit?: number, force?: boolean, folders_only?: boolean,
+//         bodies_only?: boolean, include_bodies?: boolean, deadline_ms?: number,
+//         bodies_per_account?: number }
 //   offset  indeks awal dari daftar akun terurut (default 0)
 //   limit   jumlah akun per panggilan (default 25, maks 50)
 //   force   abaikan cache yang masih segar <10 menit (default false)
 //   folders_only  hanya folder khusus (lewati INBOX yang sudah hangat)
+//   deadline_ms  anggaran waktu internal per panggilan (default 45000, maks 55000)
+//   bodies_per_account  maks pesan isi yang dihangatkan per akun (default 5, maks 10)
 //
 // Auth: admin (JWT admin) atau service_role — sama seperti email-poll-worker.
 
@@ -66,6 +79,22 @@ async function runLimited<T>(items: T[], limit: number, worker: (item: T) => Pro
   });
   await Promise.all(runners);
 }
+
+// Deadline internal per panggilan. Wall-clock maksimum Edge Function pada
+// plan gratis adalah 60 detik; berhenti lebih awal dan mengembalikan
+// next_offset membuat batch yang terpotong aman dilanjutkan pemanggil,
+// bukan mati dengan WORKER_RESOURCE_LIMIT (546) / timeout (504).
+const DEFAULT_DEADLINE_MS = 45_000;
+const MAX_DEADLINE_MS = 55_000;
+
+function makeDeadline(deadlineMs: number) {
+  const startedAt = Date.now();
+  return {
+    expired: () => Date.now() - startedAt >= deadlineMs,
+    remainingMs: () => Math.max(0, deadlineMs - (Date.now() - startedAt)),
+  };
+}
+type Deadline = ReturnType<typeof makeDeadline>;
 
 function formatAddr(a?: { name?: string; address?: string }): string {
   if (!a) return '';
@@ -161,9 +190,14 @@ async function warmFolderPage(
 // yang sudah terbuka. Pesan yang sudah ada di email_message_cache dilewati,
 // jadi menjalankan ini massal aman dan idempoten. Isi tidak menandai pesan
 // terbaca (tidak ada messageFlagsAdd di sini).
+//
+// maxBodies membatasi jumlah pesan yang benar-benar diunduh per akun dan
+// deadline menghentikan loop antar-pesan begitu anggaran waktu habis, supaya
+// satu panggilan tidak melampaui batas wall-clock/CPU/memori isolate.
 async function warmInboxBodies(
   client: ImapFlow,
   accountId: string,
+  opts: { maxBodies: number; deadline: Deadline },
 ): Promise<{ warmed: number; skipped: number }> {
   const status = await client.status('INBOX', { messages: true });
   const total = Number(status.messages) || 0;
@@ -191,6 +225,8 @@ async function warmInboxBodies(
   let skipped = 0;
   for (const uid of uids) {
     if (already.has(uid)) { skipped++; continue; }
+    if (warmed >= opts.maxBodies) break;
+    if (opts.deadline.expired()) break;
     try {
       const fetched = await client.fetchOne(String(uid), { envelope: true, bodyStructure: true }, { uid: true });
       if (!fetched?.bodyStructure) continue;
@@ -242,6 +278,8 @@ Deno.serve(async (req: Request) => {
   let foldersOnly = false;
   let bodiesOnly = false;
   let includeBodies = false;
+  let deadlineMs = DEFAULT_DEADLINE_MS;
+  let bodiesPerAccount = 5;
   try {
     const body = await req.json().catch(() => ({}));
     if (Number.isInteger(Number(body?.offset)) && Number(body.offset) >= 0) offset = Number(body.offset);
@@ -250,9 +288,16 @@ Deno.serve(async (req: Request) => {
     foldersOnly = body?.folders_only === true;
     bodiesOnly = body?.bodies_only === true;
     includeBodies = body?.include_bodies === true;
+    if (Number.isFinite(Number(body?.deadline_ms)) && Number(body.deadline_ms) > 0) {
+      deadlineMs = Math.min(Math.floor(Number(body.deadline_ms)), MAX_DEADLINE_MS);
+    }
+    if (Number.isInteger(Number(body?.bodies_per_account)) && Number(body.bodies_per_account) >= 1) {
+      bodiesPerAccount = Math.min(Number(body.bodies_per_account), PAGE_SIZE);
+    }
   } catch {
     // Body kosong: pakai default.
   }
+  const deadline = makeDeadline(deadlineMs);
 
   const { data: accounts, error: accountsError } = await admin
     .from('email_accounts')
@@ -273,8 +318,19 @@ Deno.serve(async (req: Request) => {
   let bodiesSkipped = 0;
   let failed = 0;
   const failures: Array<{ email: string; error: string }> = [];
+  // Akun yang benar-benar selesai diproses pada panggilan ini. Bila deadline
+  // tercapai di tengah batch, next_offset menunjuk akun pertama yang belum
+  // selesai supaya pemanggil dapat melanjutkan tanpa melewati akun mana pun
+  // dan tanpa mengulang akun yang sudah hangat (upsert idempoten).
+  let processedCount = 0;
+  let deadlineHit = false;
 
-  await runLimited(batch, 3, async (acc) => {
+  // Mode bodies (bodies_only / include_bodies) mengunduh isi pesan penuh:
+  // jalankan sekuensial agar memori isolate dan CPU per request tetap kecil.
+  // Mode daftar folder tetap memakai konkurensi 3 koneksi IMAP.
+  const concurrency = (bodiesOnly || includeBodies) ? 1 : 3;
+  await runLimited(batch, concurrency, async (acc) => {
+    if (deadline.expired()) { deadlineHit = true; return; }
     const accountId = String(acc.id);
     let client: ImapFlow | null = null;
     try {
@@ -297,7 +353,7 @@ Deno.serve(async (req: Request) => {
       // Mode bodies_only: hanya hangatkan cache ISI INBOX untuk batch ini.
       if (bodiesOnly) {
         try {
-          const r = await warmInboxBodies(client, accountId);
+          const r = await warmInboxBodies(client, accountId, { maxBodies: bodiesPerAccount, deadline });
           bodiesWarmed += r.warmed;
           bodiesSkipped += r.skipped;
         } catch (bodyErr) {
@@ -339,7 +395,7 @@ Deno.serve(async (req: Request) => {
       }
       if (includeBodies) {
         try {
-          const r = await warmInboxBodies(client, accountId);
+          const r = await warmInboxBodies(client, accountId, { maxBodies: bodiesPerAccount, deadline });
           bodiesWarmed += r.warmed;
           bodiesSkipped += r.skipped;
         } catch (bodyErr) {
@@ -357,6 +413,7 @@ Deno.serve(async (req: Request) => {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      processedCount++;
       if (client) {
         try {
           if (client.usable) await client.logout();
@@ -366,10 +423,17 @@ Deno.serve(async (req: Request) => {
     }
   });
 
-  const nextOffset = offset + batch.length;
+  // Dengan konkurensi 1 (mode bodies) processedCount adalah awalan batch yang
+  // selesai berurutan; dengan konkurensi >1 akun yang terlewati karena
+  // deadline berada di ekor antrean sehingga awalan yang selesai tetap aman
+  // dipakai sebagai next_offset (akun lain diulang secara idempoten).
+  const completedPrefix = Math.min(processedCount, batch.length);
+  const nextOffset = offset + completedPrefix;
+  const total = totalAccounts ?? 0;
   return jsonResponse({
     offset,
-    processed: batch.length,
+    processed: completedPrefix,
+    requested: batch.length,
     folders_only: foldersOnly,
     bodies_only: bodiesOnly,
     warmed,
@@ -379,7 +443,10 @@ Deno.serve(async (req: Request) => {
     failed,
     failures: failures.slice(0, 10),
     total_accounts: totalAccounts ?? null,
-    next_offset: nextOffset < (totalAccounts ?? 0) ? nextOffset : null,
-    done: nextOffset >= (totalAccounts ?? 0),
+    next_offset: nextOffset < total ? nextOffset : null,
+    done: nextOffset >= total,
+    deadline_hit: deadlineHit,
+    deadline_ms: deadlineMs,
+    bodies_per_account: bodiesPerAccount,
   });
 });

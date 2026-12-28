@@ -102,7 +102,9 @@ jobs:
           if [ "$BODIES_ONLY" = "true" ]; then BODIES_JSON=true; else BODIES_JSON=false; fi
           if [ "$INCLUDE_BODIES" = "true" ]; then INCLUDE_BODIES_JSON=true; else INCLUDE_BODIES_JSON=false; fi
           echo "Memanggil email-cache-warm offset=$OFFSET limit=$LIMIT force=$FORCE folders_only=$FOLDERS_ONLY bodies_only=$BODIES_ONLY include_bodies=$INCLUDE_BODIES ..."
-          curl -sS -m 290 -X POST \
+          # --fail-with-body: HTTP 546 (WORKER_RESOURCE_LIMIT) / 504 harus
+          # menggagalkan run, bukan tertelan sebagai success seperti sebelumnya.
+          curl -sS --fail-with-body -m 290 -X POST \
             "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-cache-warm" \
             -H "Authorization: Bearer $SERVICE_KEY" \
             -H "Content-Type: application/json" \
@@ -111,4 +113,16 @@ jobs:
             | tee /tmp/warm-result.json
           echo ""
           echo "=== Ringkasan batch ==="
-          python3 -c "import json; d=json.load(open('/tmp/warm-result.json')); print({k: d.get(k) for k in ['offset','processed','folders_only','bodies_only','warmed','skipped_fresh','bodies_warmed','bodies_skipped','failed','total_accounts','next_offset','done']})"
+          python3 - << 'PYEOF'
+          import json, sys
+          try:
+              d = json.load(open('/tmp/warm-result.json'))
+          except Exception as e:
+              print(f'Respons batch bukan JSON valid: {e}')
+              print(open('/tmp/warm-result.json').read()[:1000])
+              sys.exit(1)
+          print({k: d.get(k) for k in ['offset','processed','requested','folders_only','bodies_only','warmed','skipped_fresh','bodies_warmed','bodies_skipped','failed','total_accounts','next_offset','done','deadline_hit']})
+          if d.get('error'):
+              print(f"Batch gagal: {d.get('error')}")
+              sys.exit(1)
+          PYEOF
