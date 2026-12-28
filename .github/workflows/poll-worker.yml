@@ -23,28 +23,35 @@ jobs:
     permissions:
       contents: read
     env:
-      # Token pemicu khusus (POLL_TRIGGER_TOKEN): nilainya sama dengan
-      # rahasia function email-poll-worker di Supabase. Jalur Bearer
-      # service_role proyek tidak dipakai di sini karena kunci di dalam
-      # fungsi bisa sudah terotasi terpisah dari kunci proyek.
-      POLL_TRIGGER_TOKEN: ${{ secrets.POLL_TRIGGER_TOKEN }}
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
     steps:
-      - name: Call email-poll-worker (lite)
+      - name: Set up Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: 2.62.7
+
+      - name: Pasang token pemicu sementara dan panggil poll worker (lite)
         run: |
           set -euo pipefail
-          if [ -z "${POLL_TRIGGER_TOKEN:-}" ]; then
-            echo "Secret POLL_TRIGGER_TOKEN belum diset di GitHub."
-            exit 1
-          fi
-          # Header apikey wajib diisi agar lolos gateway; nilainya adalah
-          # token pemicu yang sama — fungsi membandingkan Bearer dengan
-          # rahasia POLL_TRIGGER_TOKEN miliknya sendiri.
+          # Token pemicu dibuat baru di setiap run, dipasang sebagai rahasia
+          # function email-poll-worker, lalu dipakai untuk memanggil fungsi
+          # itu sendiri. Tidak ada GitHub secret baru yang perlu dipelihara,
+          # dan token lama otomatis tidak berlaku lagi setelah run berikutnya
+          # memasang token baru. Bearer service_role proyek tidak dipakai
+          # karena kunci di dalam fungsi bisa terotasi terpisah dari kunci
+          # proyek (penyebab 401 pada percobaan sebelumnya).
+          TOKEN=$(openssl rand -hex 32)
+          echo "Memasang token pemicu ke function email-poll-worker..."
+          supabase secrets set POLL_TRIGGER_TOKEN="$TOKEN" --project-ref lbnsteamnwxietquhmvn
+          echo "Token terpasang. Memanggil email-poll-worker (lite)..."
+          # Header apikey diisi agar lolos gateway; Bearer dibandingkan
+          # fungsi dengan rahasia POLL_TRIGGER_TOKEN miliknya sendiri.
           # --fail-with-body: kegagalan worker terlihat sebagai run gagal.
           curl -sS --fail-with-body -m 120 -X POST \
             "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-poll-worker" \
-            -H "Authorization: Bearer $POLL_TRIGGER_TOKEN" \
+            -H "Authorization: Bearer $TOKEN" \
             -H "Content-Type: application/json" \
-            -H "apikey: $POLL_TRIGGER_TOKEN" \
+            -H "apikey: $TOKEN" \
             -d '{"lite": true}' \
             | tee /tmp/poll-result.json
           echo ""
