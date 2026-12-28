@@ -100,12 +100,40 @@ async function openClient(acc: { email: string; password: string; imap_host: str
   return client;
 }
 
+// Percobaan ulang koneksi khusus untuk kegagalan koneksi sesaat: server mail
+// (toscana.id.rapidplex.com) tercatat sering menolak koneksi baru dengan
+// ECONNREFUSED / timeout selama beberapa detik saat sibuk, lalu menerima lagi.
+// Versi sebelumnya hanya mencoba dua kali berurutan tanpa jeda, sehingga
+// penolakan singkat langsung menggagalkan aksi user — terutama hapus email,
+// yang selalu butuh koneksi IMAP langsung dan tidak punya jalur cache.
+// Sekarang: maks 3 percobaan dengan jeda 1 dtk lalu 2,5 dtk, dan hanya untuk
+// error koneksi yang memang sesaat (bukan salah kredensial/format, yang
+// percobaan ulangnya sia-sia dan hanya memperlambat respons).
 async function openClientWithRetry(acc: { email: string; password: string; imap_host: string; imap_port: number }) {
-  try {
-    return await openClient(acc);
-  } catch {
-    return await openClient(acc);
+  const RETRYABLE_CODES = new Set([
+    'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE',
+    'CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'GREEETING_TIMEOUT',
+  ]);
+  const isRetryableConnectError = (err: unknown): boolean => {
+    const e = err as { code?: string; message?: string } | null;
+    if (e?.code && RETRYABLE_CODES.has(e.code)) return true;
+    const m = e?.message || String(err || '');
+    return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|Failed to established connection|Failed to receive greeting/i.test(m);
+  };
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await openClient(acc);
+    } catch (err) {
+      lastError = err;
+      if (attempt >= 3 || !isRetryableConnectError(err)) throw err;
+      const delayMs = attempt === 1 ? 1000 : 2500;
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`email-imap: koneksi IMAP ke ${acc.email} gagal (percobaan ${attempt}/3): ${msg} — tunggu ${delayMs} ms lalu coba lagi`);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
   }
+  throw lastError;
 }
 
 // Koneksi IMAP yang masih terbuka disimpan per akun supaya tidak perlu login
@@ -682,7 +710,13 @@ Deno.serve(async (req: Request) => {
     console.error('email-imap error:', err);
     if (account_id_used) connectionPool.delete(account_id_used);
     if (client) { try { client.close(); } catch { /* noop */ } }
-    const message = err instanceof Error ? err.message : String(err);
+    let message = err instanceof Error ? err.message : String(err);
+    // Terjemahkan kegagalan koneksi sesaat menjadi pesan yang bisa ditindak:
+    // pengguna perlu tahu permintaannya belum dijalankan sama sekali (email
+    // tidak berubah) dan cukup mencoba lagi beberapa detik kemudian.
+    if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|CONNECT_TIMEOUT|GREEETING_TIMEOUT|Failed to established connection|Failed to receive greeting/i.test(message)) {
+      message = 'Server email sedang menolak/menunda koneksi (kemungkinan sibuk). Permintaan belum dijalankan dan email tidak berubah — silakan coba lagi dalam beberapa detik.';
+    }
     return jsonResponse({ error: message || 'Terjadi kesalahan.' }, 500);
   }
 });
