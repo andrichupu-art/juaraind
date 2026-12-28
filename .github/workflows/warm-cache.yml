@@ -59,7 +59,10 @@ jobs:
               n = str(k.get('name','')).lower()
               r = str(k.get('role','')).lower()
               return k.get('api_key') or k.get('key') or ''
-          candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
+          # Prioritaskan secret key baru (sb_secret_...), lalu legacy service_role JWT.
+          candidates = [k for k in items if str(k.get('type','')).lower() == 'secret']
+          if not candidates:
+              candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
           if not candidates:
               candidates = [k for k in items if 'secret' in str(k.get('type','')).lower() or 'secret' in str(k.get('name','')).lower()]
           if not candidates:

@@ -76,7 +76,20 @@ Deno.serve(async (req: Request) => {
 
   const authHeader = req.headers.get('authorization') || '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  const authorizedByServiceRole = serviceRoleKey && authHeader === `Bearer ${serviceRoleKey}`;
+  let authorizedByServiceRole = Boolean(serviceRoleKey && authHeader === `Bearer ${serviceRoleKey}`);
+  if (!authorizedByServiceRole) {
+    // Terima JWT legacy service_role (klaim role=service_role). Gateway
+    // Supabase sudah memverifikasi tanda tangan JWT (verify_jwt=true)
+    // sebelum request mencapai fungsi ini.
+    try {
+      const token = authHeader.replace(/^Bearer\s+/i, '');
+      const payloadPart = token.split('.')[1] || '';
+      const normalized = payloadPart.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+      const payload = JSON.parse(atob(padded));
+      if (payload?.role === 'service_role') authorizedByServiceRole = true;
+    } catch { /* bukan JWT service_role */ }
+  }
   if (!authorizedByServiceRole) {
     const denied = await requireAdmin(req);
     if (denied) return denied;
