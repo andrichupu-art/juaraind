@@ -34,6 +34,27 @@ const admin = createClient(
   Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
 );
 
+// Deadline internal per panggilan. Batas runtime Supabase Edge Functions
+// (plan gratis: CPU 50 ms, wall-clock 60 dtk, memori isolate 256 MB) membuat
+// siklus poll yang mengunduh isi email mati di tengah jalan dengan
+// WORKER_RESOURCE_LIMIT (HTTP 546) / timeout (504) — antrean menumpuk dan
+// badge tidak pernah segar. Deadline ini membuat siklus berhenti bersih
+// sebelum batas tercapai; akun yang belum terproses dikembalikan ke antrean
+// (claimed_at bersih, next_run_at segera) untuk siklus berikutnya, bukan
+// hilang atau terkunci menunggu stale-claim 10 menit.
+const POLL_DEADLINE_MS = 45_000;
+const POLL_MAX_BODIES_PER_ACCOUNT = 3;
+const WARM_SKIP_RESERVE_MS = 8_000;
+
+function makeDeadline(deadlineMs: number) {
+  const startedAt = Date.now();
+  return {
+    expired: () => Date.now() - startedAt >= deadlineMs,
+    remainingMs: () => Math.max(0, deadlineMs - (Date.now() - startedAt)),
+  };
+}
+type PollDeadline = ReturnType<typeof makeDeadline>;
+
 async function runLimited<T>(items: T[], limit: number, worker: (item: T) => Promise<void>) {
   let index = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -66,6 +87,7 @@ Deno.serve(async (req: Request) => {
   } catch {
     // Cron sering mengirim body kosong.
   }
+  const deadline = makeDeadline(POLL_DEADLINE_MS);
 
   // Akun yang sedang dibuka admin SENGAJA dilewati worker: daftar emailnya
   // sudah dimuat langsung oleh frontend lewat email-imap, dan membuka koneksi
@@ -104,11 +126,19 @@ Deno.serve(async (req: Request) => {
   );
   let success = 0;
   let failed = 0;
+  // Akun yang terlewati karena deadline tercapai sebelum sempat diproses.
+  // Konkurensi 2 membuat "terlewati" selalu berada di ekor antrean claimed,
+  // jadi aman dikembalikan ke antrean tanpa menyentuh akun yang sudah selesai.
+  const deferredAccountIds: string[] = [];
 
   // Konkurensi 4 -> 2: server mail cPanel membatasi koneksi bersamaan;
   // lonjakan 4 koneksi IMAP baru tiap 15 detik ikut memperlambat
   // cold-connect panggilan user di email-imap.
   await runLimited(queue, 2, async (row) => {
+    if (deadline.expired()) {
+      deferredAccountIds.push(String(row.account_id));
+      return;
+    }
     const accountId = String(row.account_id);
     const failures = Number(row.failures) || 0;
     const previousError = previousErrors.get(accountId) || null;
@@ -134,6 +164,21 @@ Deno.serve(async (req: Request) => {
       const unseen = Number(status.unseen) || 0;
       const total = Number(status.messages) || 0;
       const now = new Date().toISOString();
+      // Badge + antrean dicatat DULU, sebelum warming daftar/isi. Satu RPC
+      // atomik (complete_email_poll) menggantikan baca-state + upsert state
+      // + update queue (3 request REST) menjadi 1 request. Dengan urutan ini,
+      // kegagalan atau keterpotongan warming tidak lagi menggagalkan polling
+      // badge — siklus tetap tercatat sukses walau warming terpotong deadline.
+      const nextIntervalSeconds = row.watch_notif ? 60 : 300;
+      const { error: completeError } = await admin.rpc('complete_email_poll', {
+        p_account_id: accountId,
+        p_success: true,
+        p_unseen: unseen,
+        p_total: total,
+        p_interval_seconds: nextIntervalSeconds,
+      });
+      if (completeError) throw completeError;
+      success++;
       // Hangatkan cache daftar bersama (halaman 1 INBOX, page_size 10 —
       // sama dengan MAIL_PAGE_SIZE frontend) memakai koneksi IMAP yang
       // sudah terbuka ini. Dengan begitu pembukaan daftar email pertama di
@@ -188,6 +233,10 @@ Deno.serve(async (req: Request) => {
         // dingin. Isi pesan immutable per UID, jadi aman disimpan. Pesan
         // yang belum pernah di-cache saja yang diambil; kegagalan satu
         // pesan tidak menggagalkan yang lain maupun polling badge.
+        // Dibatasi maks POLL_MAX_BODIES_PER_ACCOUNT pesan per akun per siklus
+        // dan dilewati bila sisa waktu deadline menipis — pengunduhan isi
+        // adalah bagian terberat siklus dan jalur warmer massal
+        // (email-cache-warm bodies_only) yang menutup sisanya.
         if (warmUids.length) {
           const { data: existingRows } = await admin
             .from('email_message_cache')
@@ -197,7 +246,10 @@ Deno.serve(async (req: Request) => {
             .in('uid', warmUids);
           const alreadyCached = new Set((existingRows || []).map((r) => Number(r.uid)));
           const missingUids = warmUids.filter((uid) => !alreadyCached.has(uid));
+          let bodiesWarmed = 0;
           for (const uid of missingUids) {
+            if (bodiesWarmed >= POLL_MAX_BODIES_PER_ACCOUNT) break;
+            if (deadline.remainingMs() <= WARM_SKIP_RESERVE_MS) break;
             try {
               const fetched = await client.fetchOne(String(uid), { envelope: true, bodyStructure: true }, { uid: true });
               if (!fetched?.bodyStructure) continue;
@@ -210,6 +262,7 @@ Deno.serve(async (req: Request) => {
                 updated_at: now,
               }, { onConflict: 'account_id,folder,uid' });
               if (msgCacheError) console.warn('Gagal menghangatkan cache isi email:', accountId, uid, msgCacheError.message);
+              else bodiesWarmed++;
             } catch (msgWarmErr) {
               console.warn('Penghangatan cache isi email gagal:', accountId, uid, msgWarmErr instanceof Error ? msgWarmErr.message : String(msgWarmErr));
             }
@@ -218,20 +271,6 @@ Deno.serve(async (req: Request) => {
       } catch (warmErr) {
         console.warn('Penghangatan cache daftar email gagal:', accountId, warmErr instanceof Error ? warmErr.message : String(warmErr));
       }
-      // Satu RPC atomik menggantikan baca-state + upsert state + update
-      // queue (3 request REST) menjadi 1 request — menurunkan volume log
-      // gateway tanpa mengubah perilaku: interval akun non-watch tetap
-      // 300s (watch 60s), badge tetap segar dalam hitungan menit.
-      const nextIntervalSeconds = row.watch_notif ? 60 : 300;
-      const { error: completeError } = await admin.rpc('complete_email_poll', {
-        p_account_id: accountId,
-        p_success: true,
-        p_unseen: unseen,
-        p_total: total,
-        p_interval_seconds: nextIntervalSeconds,
-      });
-      if (completeError) throw completeError;
-      success++;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const nextFailures = failures + 1;
@@ -263,5 +302,27 @@ Deno.serve(async (req: Request) => {
     }
   });
 
-  return jsonResponse({ processed: queue.length, success, failed });
+  // Kembalikan akun yang belum sempat diproses karena deadline ke antrean
+  // dengan claimed_at bersih dan next_run_at segera, supaya siklus berikutnya
+  // (cron ~15 detik) langsung dapat meng-claim ulang tanpa menunggu
+  // stale-claim 10 menit. Kegagalan pengembalian hanya dicatat — akun tetap
+  // akan ter-claim lagi lewat jalur stale-claim seperti sebelumnya.
+  if (deferredAccountIds.length) {
+    const { error: releaseError } = await admin.from('email_poll_queue').update({
+      claimed_at: null,
+      next_run_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }).in('account_id', deferredAccountIds);
+    if (releaseError) {
+      console.warn('Gagal mengembalikan akun terlewat deadline ke antrean:', releaseError.message);
+    }
+  }
+
+  return jsonResponse({
+    processed: queue.length,
+    success,
+    failed,
+    deferred: deferredAccountIds.length,
+    deadline_hit: deferredAccountIds.length > 0,
+  });
 });
