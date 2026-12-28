@@ -45,48 +45,64 @@ jobs:
           items = d if isinstance(d, list) else d.get('keys', [])
           def pick(k):
               return k.get('api_key') or k.get('key') or ''
-          # Gateway Edge Function HANYA menerima legacy service_role JWT
-          # (berawalan eyJ dan berpayload role=service_role) sebagai Bearer.
-          # Kunci sb_secret_ tidak diterima gateway dan selalu 401
-          # ("Sesi tidak valid") — jadi JWT legacy harus dicari lebih dulu,
-          # BUKAN sebagai fallback terakhir.
           import base64
-          def is_service_jwt(k):
-              v = pick(k)
+          def jwt_role(v):
               if not v.startswith('eyJ'):
-                  return False
+                  return None
               try:
                   payload = v.split('.')[1]
                   payload += '=' * (-len(payload) % 4)
                   claims = json.loads(base64.urlsafe_b64decode(payload))
-                  return claims.get('role') == 'service_role'
+                  return claims.get('role')
               except Exception:
-                  return False
-          candidates = [k for k in items if is_service_jwt(k)]
-          if not candidates:
-              candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
-          if not candidates:
-              candidates = [k for k in items if str(k.get('type','')).lower() == 'secret']
-          if not candidates:
-              candidates = [k for k in items if 'secret' in str(k.get('type','')).lower() or 'secret' in str(k.get('name','')).lower()]
-          if not candidates:
-              raise SystemExit('Tidak ada key service_role/secret pada output CLI')
-          open('/tmp/service_key.txt','w').write(pick(candidates[0]))
+                  return None
+          # Diagnostik aman: hanya metadata + panjang kunci + klaim role JWT,
+          # tidak pernah nilai kunci itu sendiri.
+          values = []
+          for k in items:
+              v = pick(k)
+              print({kk: k.get(kk) for kk in ['id','name','type','role','disabled'] if kk in k}, 'keylen=', len(v), 'jwt_role=', jwt_role(v))
+              if v:
+                  values.append(v)
+          def rank(v):
+              if jwt_role(v) == 'service_role':
+                  return 0
+              if v.startswith('eyJ'):
+                  return 1
+              if 'secret' in v:
+                  return 2
+              return 3
+          values = sorted(values, key=rank)
+          if not values:
+              raise SystemExit('Tidak ada kandidat kunci pada output CLI')
+          open('/tmp/candidates.txt','w').write('\n'.join(values))
+          print('kandidat kunci untuk dicoba:', len(values))
           PYEOF
-          SERVICE_KEY=$(cat /tmp/service_key.txt)
-          if [ -z "$SERVICE_KEY" ]; then
-            echo "Service role key tidak ditemukan."
+          # Coba kandidat kunci satu per satu; yang diterima fungsi adalah
+          # kunci yang sama dengan SUPABASE_SERVICE_ROLE_KEY di dalam fungsi.
+          # --fail-with-body: respons error tetap terlihat di log.
+          OK=0
+          i=0
+          while IFS= read -r SERVICE_KEY; do
+            i=$((i+1))
+            [ -z "$SERVICE_KEY" ] && continue
+            echo "Mencoba kandidat kunci #$i ..."
+            if curl -sS --fail-with-body -m 120 -X POST \
+              "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-poll-worker" \
+              -H "Authorization: Bearer $SERVICE_KEY" \
+              -H "Content-Type: application/json" \
+              -H "apikey: $SERVICE_KEY" \
+              -d '{"lite": true}' | tee /tmp/poll-result.json; then
+              echo "Kandidat #$i diterima."
+              OK=1
+              break
+            fi
+            echo "Kandidat #$i ditolak, lanjut ke berikutnya."
+          done < /tmp/candidates.txt
+          if [ "$OK" != "1" ]; then
+            echo "Semua kandidat kunci ditolak."
             exit 1
           fi
-          # --fail-with-body: kegagalan worker harus terlihat sebagai run
-          # gagal, bukan tertelan sebagai success.
-          curl -sS --fail-with-body -m 120 -X POST \
-            "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-poll-worker" \
-            -H "Authorization: Bearer $SERVICE_KEY" \
-            -H "Content-Type: application/json" \
-            -H "apikey: $SERVICE_KEY" \
-            -d '{"lite": true}' \
-            | tee /tmp/poll-result.json
           echo ""
           python3 - << 'PYEOF'
           import json, sys
