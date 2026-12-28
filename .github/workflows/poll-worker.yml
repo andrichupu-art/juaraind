@@ -43,15 +43,39 @@ jobs:
           TOKEN=$(openssl rand -hex 32)
           echo "Memasang token pemicu ke function email-poll-worker..."
           supabase secrets set POLL_TRIGGER_TOKEN="$TOKEN" --project-ref lbnsteamnwxietquhmvn
-          echo "Token terpasang. Memanggil email-poll-worker (lite)..."
-          # Header apikey diisi agar lolos gateway; Bearer dibandingkan
-          # fungsi dengan rahasia POLL_TRIGGER_TOKEN miliknya sendiri.
+          echo "Token terpasang. Mengambil anon key proyek untuk gateway..."
+          supabase projects api-keys --project-ref lbnsteamnwxietquhmvn --output json > /tmp/keys.json 2>/tmp/keys.err || true
+          ANON_KEY=$(python3 - << 'PYEOF'
+          import json
+          try:
+              d = json.load(open('/tmp/keys.json'))
+          except Exception as e:
+              print('keys.json tidak valid:', e)
+              raise SystemExit(1)
+          items = d if isinstance(d, list) else d.get('keys', [])
+          for k in items:
+              v = k.get('api_key') or k.get('key') or ''
+              if str(k.get('name','')).lower() == 'anon' or str(k.get('type','')).lower() == 'anon':
+                  print(v)
+                  break
+          PYEOF
+          )
+          if [ -z "$ANON_KEY" ]; then
+            echo "Anon key proyek tidak ditemukan pada output CLI."
+            exit 1
+          fi
+          echo "Anon key didapat. Memanggil email-poll-worker (lite)..."
+          # Gateway memvalidasi Bearer sebagai JWT kunci proyek, jadi Bearer
+          # dan apikey memakai anon key. Token pemicu dikirim lewat header
+          # khusus x-poll-trigger-token yang hanya dibaca fungsi sendiri —
+          # Bearer non-JWT ditolak gateway sebelum fungsi sempat berjalan.
           # --fail-with-body: kegagalan worker terlihat sebagai run gagal.
           curl -sS --fail-with-body -m 120 -X POST \
             "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-poll-worker" \
-            -H "Authorization: Bearer $TOKEN" \
+            -H "Authorization: Bearer $ANON_KEY" \
             -H "Content-Type: application/json" \
-            -H "apikey: $TOKEN" \
+            -H "apikey: $ANON_KEY" \
+            -H "x-poll-trigger-token: $TOKEN" \
             -d '{"lite": true}' \
             | tee /tmp/poll-result.json
           echo ""

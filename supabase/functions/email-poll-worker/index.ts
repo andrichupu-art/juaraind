@@ -81,7 +81,13 @@ Deno.serve(async (req: Request) => {
   // nilainya sama di GitHub secret pemanggil; ia hanya membuka siklus poll
   // yang sama dengan yang sudah bisa dipicu admin dari frontend.
   const pollTriggerToken = Deno.env.get('POLL_TRIGGER_TOKEN') || '';
-  const authorizedByTriggerToken = pollTriggerToken && authHeader === `Bearer ${pollTriggerToken}`;
+  // Token pemicu dikirim lewat header khusus, BUKAN Bearer: gateway Edge
+  // Functions memvalidasi Bearer sebagai JWT kunci proyek dan menolak token
+  // non-JWT dengan UNAUTHORIZED_INVALID_JWT_FORMAT sebelum fungsi berjalan.
+  // Header khusus tidak disentuh gateway, jadi fungsi yang membandingkannya
+  // sendiri dengan rahasia POLL_TRIGGER_TOKEN.
+  const triggerHeader = req.headers.get('x-poll-trigger-token') || '';
+  const authorizedByTriggerToken = pollTriggerToken && triggerHeader === pollTriggerToken;
   if (!authorizedByServiceRole && !authorizedByTriggerToken) {
     const denied = await requireAdmin(req);
     if (denied) return denied;
