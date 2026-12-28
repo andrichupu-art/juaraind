@@ -16,7 +16,7 @@ on:
       limit:
         description: 'Jumlah akun per panggilan (maks 50)'
         required: true
-        default: '25'
+        default: '10'
         type: string
       force:
         description: 'Abaikan cache segar <10 menit (true/false)'
