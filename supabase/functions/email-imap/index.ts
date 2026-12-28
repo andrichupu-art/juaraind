@@ -74,14 +74,18 @@ async function openClient(acc: { email: string; password: string; imap_host: str
     secure: true,
     auth: { user: acc.email, pass: acc.password },
     logger: false,
-    // Timeout dipersingkat dari 12s/10s/30s: cold-connect yang macet kini
-    // gagal dalam ~5 detik lalu langsung dicoba ulang sekali (lihat
-    // openClientWithRetry), bukan menunggu belasan detik. socketTimeout
-    // tetap lebih besar dari greetingTimeout karena FETCH daftar email di
-    // mailbox besar bisa berjalan lebih lama dari greeting.
-    connectionTimeout: 5000,
-    greetingTimeout: 5000,
-    socketTimeout: 20000,
+    // Diukur langsung ke toscana.id.rapidplex.com:993 pada 2026-12-28:
+    // handshake TLS 3-8,5 detik, greeting sampai 5,6 detik, dan satu
+    // percobaan timeout di 15 detik. Timeout 5 detik versi sebelumnya
+    // justru akan MEMATAHKAN koneksi yang sehat-tapi-lambat itu di tengah
+    // handshake. Nilai sekarang memberi ruang untuk server lambat tersebut
+    // sambil tetap membatasi kegagalan total: connection/greeting 15 detik,
+    // socket 30 detik (FETCH daftar di mailbox besar butuh lebih lama).
+    // Retry sekali di openClientWithRetry hanya untuk kegagalan koneksi
+    // awal; frontend menutupi jeda ini dengan cache persisten + prefetch.
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 30000,
   });
   // Tanpa listener 'error', EventEmitter bisa melempar uncaught error saat
   // koneksi diputus server dan menjatuhkan seluruh isolate.

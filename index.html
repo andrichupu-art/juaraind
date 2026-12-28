@@ -1915,33 +1915,105 @@ let MAIL_SEARCH_TIMER=null;
 // segar dari server menimpanya di belakang layar. Ini membuat perpindahan
 // akun terasa instan meski koneksi IMAP dingin. Cache folder per akun juga
 // disimpan supaya panggilan 'folders' tidak perlu diulang setiap berpindah.
-// TTL daftar: 30 detik (setelah itu cache tetap dipakai untuk ditampilkan
-// dulu, tapi selalu ada revalidasi jaringan). TTL folder: 10 menit.
-const MAIL_LIST_CACHE_TTL_MS=30000, MAIL_FOLDERS_CACHE_TTL_MS=600000;
+//
+// Pengukuran 2026-12-28 ke toscana.id.rapidplex.com:993 menunjukkan server
+// IMAP sendiri lambat — handshake TLS 3-8,5 detik, greeting sampai 5,6 detik,
+// satu percobaan timeout 15 detik. Artinya panggilan pertama per akun memang
+// tidak bisa dibuat instan dari frontend mana pun. Karena itu cache daftar
+// kini PERSISTEN di localStorage (bertahan setelah reload halaman), retensi
+// 24 jam: setelah akun pernah dibuka sekali, perpindahan berikutnya selalu
+// instan. Selain itu ada prefetch latar belakang: saat panel email dibuka,
+// INBOX akun lain diambil diam-diam satu-per-satu (jeda 2,5 detik antar akun)
+// sehingga akun yang belum pernah dibuka pun kemungkinan besar sudah
+// ter-cache saat admin berpindah. Daftar dari cache SELALU direvalidasi ke
+// server (kecuali entri sangat segar <15 detik), jadi data tidak pernah basi
+// lebih dari satu siklus revalidasi.
+const MAIL_LIST_CACHE_TTL_MS=15000, MAIL_FOLDERS_CACHE_TTL_MS=600000;
+const MAIL_LIST_CACHE_MAX_AGE_MS=24*60*60*1000;
+const MAIL_LIST_CACHE_KEY='juara-mail-list-cache-v1';
+const MAIL_FOLDERS_CACHE_KEY='juara-mail-folders-cache-v1';
 const MAIL_LIST_CACHE=new Map(), MAIL_FOLDERS_CACHE=new Map();
+let mailCacheHydrated=false;
+function mailCacheHydrate(){
+  if(mailCacheHydrated)return; mailCacheHydrated=true;
+  try{
+    const rawList=localStorage.getItem(MAIL_LIST_CACHE_KEY);
+    if(rawList){
+      const now=Date.now();
+      for(const [k,e] of Object.entries(JSON.parse(rawList)||{})){
+        if(e && typeof e.at==='number' && now-e.at<=MAIL_LIST_CACHE_MAX_AGE_MS) MAIL_LIST_CACHE.set(k,e);
+      }
+    }
+  }catch{ /* localStorage tidak tersedia: cache memori saja */ }
+  try{
+    const rawFolders=localStorage.getItem(MAIL_FOLDERS_CACHE_KEY);
+    if(rawFolders){
+      const now=Date.now();
+      for(const [k,e] of Object.entries(JSON.parse(rawFolders)||{})){
+        if(e && typeof e.at==='number' && now-e.at<=MAIL_FOLDERS_CACHE_TTL_MS) MAIL_FOLDERS_CACHE.set(k,e);
+      }
+    }
+  }catch{ /* noop */ }
+}
+function mailCachePersist(){
+  try{ localStorage.setItem(MAIL_LIST_CACHE_KEY,JSON.stringify(Object.fromEntries(MAIL_LIST_CACHE))); }catch{ /* kuota penuh/privat: abaikan */ }
+  try{ localStorage.setItem(MAIL_FOLDERS_CACHE_KEY,JSON.stringify(Object.fromEntries(MAIL_FOLDERS_CACHE))); }catch{ /* noop */ }
+}
 function mailListCacheKey(accountId,folder,page,query){ return [accountId,folder,page,query||''].join('|'); }
 function mailListCacheGet(key){
+  mailCacheHydrate();
   const e=MAIL_LIST_CACHE.get(key); if(!e) return null;
-  if(Date.now()-e.at>MAIL_LIST_CACHE_TTL_MS) MAIL_LIST_CACHE.delete(key);
+  if(Date.now()-e.at>MAIL_LIST_CACHE_MAX_AGE_MS){ MAIL_LIST_CACHE.delete(key); mailCachePersist(); return null; }
   return e;
 }
 function mailListCacheSet(key,data){
+  mailCacheHydrate();
   MAIL_LIST_CACHE.set(key,{at:Date.now(),data});
   if(MAIL_LIST_CACHE.size>120){
     const oldest=[...MAIL_LIST_CACHE.entries()].sort((a,b)=>a[1].at-b[1].at).slice(0,40);
     oldest.forEach(([k])=>MAIL_LIST_CACHE.delete(k));
   }
+  mailCachePersist();
 }
 function mailListCacheInvalidateAccount(accountId){
+  mailCacheHydrate();
   const prefix=String(accountId)+'|';
   for(const k of [...MAIL_LIST_CACHE.keys()]) if(k.startsWith(prefix)) MAIL_LIST_CACHE.delete(k);
+  mailCachePersist();
 }
 function mailFoldersCacheGet(accountId){
+  mailCacheHydrate();
   const e=MAIL_FOLDERS_CACHE.get(String(accountId)); if(!e) return null;
-  if(Date.now()-e.at>MAIL_FOLDERS_CACHE_TTL_MS){ MAIL_FOLDERS_CACHE.delete(String(accountId)); return null; }
+  if(Date.now()-e.at>MAIL_FOLDERS_CACHE_TTL_MS){ MAIL_FOLDERS_CACHE.delete(String(accountId)); mailCachePersist(); return null; }
   return e.folders;
 }
-function mailFoldersCacheSet(accountId,folders){ MAIL_FOLDERS_CACHE.set(String(accountId),{at:Date.now(),folders}); }
+function mailFoldersCacheSet(accountId,folders){
+  mailCacheHydrate();
+  MAIL_FOLDERS_CACHE.set(String(accountId),{at:Date.now(),folders});
+  mailCachePersist();
+}
+// Prefetch INBOX akun lain di latar belakang (satu per satu, jeda 2,5 detik)
+// supaya akun yang belum pernah dibuka ikut ter-cache. Hanya mengisi cache;
+// tidak mengubah tampilan. Dibatalkan diam-diam bila akun berubah.
+let MAIL_PREFETCH_TIMER=null;
+function scheduleMailPrefetch(){
+  if(MAIL_PREFETCH_TIMER)return;
+  MAIL_PREFETCH_TIMER=setTimeout(async ()=>{
+    MAIL_PREFETCH_TIMER=null;
+    for(const acc of MAIL_ACCOUNTS){
+      const id=String(acc.id);
+      if(id===String(MAIL_ACTIVE))continue;
+      const key=mailListCacheKey(id,'INBOX',1,'');
+      const existing=mailListCacheGet(key);
+      if(existing && Date.now()-existing.at<=MAIL_LIST_CACHE_MAX_AGE_MS)continue;
+      try{
+        const data=await invokeMailImap({action:'list',account_id:id,folder:'INBOX',page:1,page_size:MAIL_PAGE_SIZE,query:''});
+        mailListCacheSet(key,data);
+      }catch{ /* prefetch gagal: abaikan, akun akan dimuat normal saat dibuka */ }
+      await new Promise(r=>setTimeout(r,2500));
+    }
+  },4000);
+}
 const MAIL_WATCH_INTERVAL_MS=15000;
 const MAIL_WATCH_RECONCILE_INTERVAL_MS=60000;
 let MAIL_WATCH_LAST_SYNC_AT=0;
@@ -2076,6 +2148,7 @@ async function loadMailAccounts(){
     $('#mailList').innerHTML='<div class="mail-empty">Belum ada akun email.<br>Klik "⚙ Kelola Akun" untuk menambahkan.</div>';
   }
   startMailWatch();
+  scheduleMailPrefetch();
 }
 
 // FIX: dipanggil sekali saat pertama kali membuka tab "Kelola Email". Menampilkan
@@ -2689,6 +2762,10 @@ async function loadMailList(accountId=MAIL_ACTIVE, folder=MAIL_FOLDER, page=MAIL
     if(folder==='INBOX' && MAIL_PAGE===1 && !query && typeof cached.data?.total==='number') MAIL_INBOX_TOTAL=cached.data.total;
     renderMailList();
     showingStale=true;
+    // Entri sangat segar (<15 detik, mis. hasil prefetch barusan): tidak perlu
+    // menunggu IMAP lambat hanya untuk revalidasi. Siklus polling berikutnya
+    // akan menyegarkannya.
+    if(Date.now()-cached.at<=MAIL_LIST_CACHE_TTL_MS)return;
   }else{
     $('#mailList').innerHTML='<div class="mail-empty">Memuat email…</div>';
   }

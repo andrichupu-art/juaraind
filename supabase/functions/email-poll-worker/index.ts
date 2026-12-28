@@ -120,9 +120,11 @@ Deno.serve(async (req: Request) => {
         secure: true,
         auth: { user: String(row.email), pass: password },
         logger: false,
-        connectionTimeout: 5000,
-        greetingTimeout: 5000,
-        socketTimeout: 20000,
+        // Selaras email-imap: server IMAP terukur lambat (TLS 3-8,5s,
+        // greeting s.d. 5,6s). Timeout 5s akan mematahkan koneksi sehat.
+        connectionTimeout: 15000,
+        greetingTimeout: 15000,
+        socketTimeout: 30000,
       });
       client.on('error', () => {});
       await client.connect();
