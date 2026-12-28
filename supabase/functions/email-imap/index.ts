@@ -183,6 +183,59 @@ async function getPooledClient(account_id: string, acc: { email: string; passwor
   }
 }
 
+// Segarkan cache daftar di latar belakang. Fungsi ini MANDIRI: membuka
+// koneksi IMAP-nya sendiri lewat pool (bukan memakai klien milik request
+// yang sedang berjalan), sehingga aman dipanggil dari waitUntil setelah
+// respons cache dikirim. Kegagalan apa pun hanya dicatat — cache lama tetap
+// berlaku dan akan dicoba segarkan lagi pada request berikutnya.
+async function refreshListCacheInBackground(account_id: string, folder: string, requestedPage: number, pageSize: number) {
+  try {
+    const acc = await getAccount(account_id);
+    const bgClient = await getPooledClient(account_id, acc);
+    const lock = await bgClient.getMailboxLock(folder);
+    try {
+      const mailboxTotal = bgClient.mailbox && 'exists' in bgClient.mailbox ? bgClient.mailbox.exists : 0;
+      const totalPages = Math.max(1, Math.ceil(mailboxTotal / pageSize));
+      const page = Math.min(Math.max(1, requestedPage), totalPages);
+      const fresh: Array<Record<string, unknown>> = [];
+      if (mailboxTotal > 0) {
+        const to = mailboxTotal - (page - 1) * pageSize;
+        const from = Math.max(1, to - pageSize + 1);
+        for await (const msg of bgClient.fetch(`${from}:${to}`, { envelope: true, flags: true, uid: true })) {
+          fresh.push({
+            uid: msg.uid,
+            subject: msg.envelope?.subject || '',
+            from: formatAddr(msg.envelope?.from?.[0]),
+            to: formatAddrList(msg.envelope?.to),
+            date: msg.envelope?.date || null,
+            seen: msg.flags?.has?.('\\Seen') || false,
+          });
+        }
+      }
+      fresh.sort((a, b) => new Date(b.date as string).getTime() - new Date(a.date as string).getTime());
+      const { error } = await admin.from('email_list_cache').upsert({
+        account_id,
+        folder,
+        page,
+        page_size: pageSize,
+        payload: { messages: fresh, total: mailboxTotal, page, page_size: pageSize, total_pages: totalPages },
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'account_id,folder,page,page_size' });
+      if (error) console.warn('email-imap: upsert cache daftar gagal:', error.message);
+    } finally {
+      lock.release();
+    }
+  } catch (err) {
+    console.warn('email-imap: gagal menyegarkan cache daftar di latar:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function scheduleListCacheRefresh(account_id: string, folder: string, requestedPage: number, pageSize: number) {
+  const promise = refreshListCacheInBackground(account_id, folder, requestedPage, pageSize);
+  const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+  if (runtime?.waitUntil) runtime.waitUntil(promise);
+}
+
 function specialUseLabel(mbox: { path: string; name?: string; specialUse?: string }) {
   const use = mbox.specialUse;
   if (isSentMailbox(mbox)) return 'Terkirim';
@@ -278,6 +331,40 @@ Deno.serve(async (req: Request) => {
     if (!account_id) return jsonResponse({ error: 'account_id wajib diisi.' }, 400);
     account_id_used = account_id;
 
+    // Jalur cepat cache daftar: periksa email_list_cache SEBELUM membuka
+    // koneksi IMAP. Urutan ini penting — sebelumnya pengecekan cache berada
+    // SETELAH getPooledClient(), sehingga setiap akun yang koneksinya dingin
+    // tetap membayar handshake IMAP yang lambat (3-15 detik) walau datanya
+    // sudah ada di cache; hanya akun yang kebetulan pool-nya hangat yang
+    // terasa instan. Itulah sumber inkonsistensi antar-akun. Sekarang cache
+    // hit selalu milidetik, cache miss baru membuka IMAP seperti biasa.
+    // Pencarian (query) tidak pernah di-cache dan selalu lewat IMAP.
+    if (action === 'list') {
+      const folder = typeof body.folder === 'string' && body.folder ? body.folder : 'INBOX';
+      const pageSizeValue = Number(body.page_size ?? body.limit ?? 50);
+      const requestedPage = Number(body.page ?? 1);
+      const query = typeof body.query === 'string' ? body.query.trim() : '';
+      const validPaging = Number.isInteger(pageSizeValue) && pageSizeValue >= 1
+        && Number.isInteger(requestedPage) && requestedPage >= 1;
+      if (!query && validPaging) {
+        const pageSize = Math.min(pageSizeValue, 100);
+        const { data: cachedRow, error: cacheError } = await admin
+          .from('email_list_cache')
+          .select('payload')
+          .eq('account_id', account_id)
+          .eq('folder', folder)
+          .eq('page', requestedPage)
+          .eq('page_size', pageSize)
+          .maybeSingle();
+        if (cacheError) {
+          console.warn('email-imap: baca email_list_cache gagal, lanjut ke IMAP:', cacheError.message);
+        } else if (cachedRow?.payload) {
+          scheduleListCacheRefresh(account_id, folder, requestedPage, pageSize);
+          return jsonResponse(cachedRow.payload);
+        }
+      }
+    }
+
     const acc = await getAccount(account_id);
     client = await getPooledClient(account_id, acc);
 
@@ -307,74 +394,6 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: 'page harus berupa bilangan bulat positif.' }, 400);
       }
       const query = typeof body.query === 'string' ? body.query.trim() : '';
-      // Cache daftar bersama di server (tabel email_list_cache): untuk
-      // daftar tanpa pencarian, kembalikan payload terakhir SEGERA dan
-      // segarkan di latar belakang lewat fetch IMAP di bawah. Server IMAP
-      // terukur lambat (TLS 3-8,5s + greeting s.d. 5,6s per koneksi dingin),
-      // jadi jalur cache ini membuat pembukaan pertama di browser/device
-      // mana pun instan; poll-worker juga menyegarkan cache ini berkala.
-      // Pencarian (query) selalu langsung ke IMAP dan tidak di-cache.
-      if (!query) {
-        const { data: cachedRow } = await admin
-          .from('email_list_cache')
-          .select('payload')
-          .eq('account_id', account_id)
-          .eq('folder', folder)
-          .eq('page', requestedPage)
-          .eq('page_size', pageSize)
-          .maybeSingle();
-        if (cachedRow?.payload) {
-          const payload = cachedRow.payload as Record<string, unknown>;
-          // Segarkan di latar belakang tanpa menunda respons: salin konteks
-          // request ini (klien IMAP yang sama) ke pekerjaan fire-and-forget.
-          const bgClient = client;
-          const bgBody = { folder, pageSize, requestedPage };
-          const refreshInBackground = async () => {
-            try {
-              const lock = await bgClient.getMailboxLock(bgBody.folder);
-              try {
-                const mailboxTotal = bgClient.mailbox && 'exists' in bgClient.mailbox ? bgClient.mailbox.exists : 0;
-                const totalPages = Math.max(1, Math.ceil(mailboxTotal / bgBody.pageSize));
-                const page = Math.min(bgBody.requestedPage, totalPages);
-                const fresh: Array<Record<string, unknown>> = [];
-                if (mailboxTotal > 0) {
-                  const to = mailboxTotal - (page - 1) * bgBody.pageSize;
-                  const from = Math.max(1, to - bgBody.pageSize + 1);
-                  for await (const msg of bgClient.fetch(`${from}:${to}`, { envelope: true, flags: true, uid: true })) {
-                    fresh.push({
-                      uid: msg.uid,
-                      subject: msg.envelope?.subject || '',
-                      from: formatAddr(msg.envelope?.from?.[0]),
-                      to: formatAddrList(msg.envelope?.to),
-                      date: msg.envelope?.date || null,
-                      seen: msg.flags?.has?.('\\Seen') || false,
-                    });
-                  }
-                }
-                fresh.sort((a, b) => new Date(b.date as string).getTime() - new Date(a.date as string).getTime());
-                await admin.from('email_list_cache').upsert({
-                  account_id,
-                  folder: bgBody.folder,
-                  page,
-                  page_size: bgBody.pageSize,
-                  payload: { messages: fresh, total: mailboxTotal, page, page_size: bgBody.pageSize, total_pages: totalPages },
-                  updated_at: new Date().toISOString(),
-                }, { onConflict: 'account_id,folder,page,page_size' });
-              } finally {
-                lock.release();
-              }
-            } catch (err) {
-              console.warn('email-imap: gagal menyegarkan cache daftar di latar:', err instanceof Error ? err.message : String(err));
-            }
-          };
-          // EdgeRuntime.waitUntil tersedia di Supabase Edge Functions; fallback
-          // ke fire-and-forget biasa bila tidak ada.
-          const bgPromise = refreshInBackground();
-          const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
-          if (runtime?.waitUntil) runtime.waitUntil(bgPromise);
-          return jsonResponse(payload);
-        }
-      }
       const lock = await client.getMailboxLock(folder);
       const messages: Array<Record<string, unknown>> = [];
       let total = 0;
@@ -432,7 +451,7 @@ Deno.serve(async (req: Request) => {
         total_pages: Math.max(1, Math.ceil(total / pageSize)),
       };
       if (!query) {
-        await admin.from('email_list_cache').upsert({
+        const { error: cacheUpsertError } = await admin.from('email_list_cache').upsert({
           account_id,
           folder,
           page,
@@ -440,6 +459,7 @@ Deno.serve(async (req: Request) => {
           payload,
           updated_at: new Date().toISOString(),
         }, { onConflict: 'account_id,folder,page,page_size' });
+        if (cacheUpsertError) console.warn('email-imap: tulis email_list_cache gagal (abaikan):', cacheUpsertError.message);
       }
       return jsonResponse(payload);
     }
