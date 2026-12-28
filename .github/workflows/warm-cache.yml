@@ -35,7 +35,7 @@ jobs:
       - name: Set up Supabase CLI
         uses: supabase/setup-cli@v1
         with:
-          version: latest
+          version: 2.62.7
 
       - name: Call email-cache-warm batch
         run: |
