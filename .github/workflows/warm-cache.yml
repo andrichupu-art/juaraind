@@ -77,7 +77,24 @@ jobs:
           # Gateway Edge Function menerima legacy service_role JWT sebagai Bearer;
           # sb_secret tidak diterima sebagai Bearer. Fungsi warmer menerima JWT
           # ber-klaim role=service_role yang sudah diverifikasi gateway.
-          candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
+          # Kunci sb_secret_ ditolak gateway dengan 401 ("Sesi tidak valid"),
+          # jadi cari JWT legacy service_role (eyJ... berpayload
+          # role=service_role) secara eksplisit LEBIH DULU.
+          import base64
+          def is_service_jwt(k):
+              v = pick(k)
+              if not v.startswith('eyJ'):
+                  return False
+              try:
+                  payload = v.split('.')[1]
+                  payload += '=' * (-len(payload) % 4)
+                  claims = json.loads(base64.urlsafe_b64decode(payload))
+                  return claims.get('role') == 'service_role'
+              except Exception:
+                  return False
+          candidates = [k for k in items if is_service_jwt(k)]
+          if not candidates:
+              candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
           if not candidates:
               candidates = [k for k in items if str(k.get('type','')).lower() == 'secret']
           if not candidates:

@@ -45,7 +45,26 @@ jobs:
           items = d if isinstance(d, list) else d.get('keys', [])
           def pick(k):
               return k.get('api_key') or k.get('key') or ''
-          candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
+          # Gateway Edge Function HANYA menerima legacy service_role JWT
+          # (berawalan eyJ dan berpayload role=service_role) sebagai Bearer.
+          # Kunci sb_secret_ tidak diterima gateway dan selalu 401
+          # ("Sesi tidak valid") — jadi JWT legacy harus dicari lebih dulu,
+          # BUKAN sebagai fallback terakhir.
+          import base64
+          def is_service_jwt(k):
+              v = pick(k)
+              if not v.startswith('eyJ'):
+                  return False
+              try:
+                  payload = v.split('.')[1]
+                  payload += '=' * (-len(payload) % 4)
+                  claims = json.loads(base64.urlsafe_b64decode(payload))
+                  return claims.get('role') == 'service_role'
+              except Exception:
+                  return False
+          candidates = [k for k in items if is_service_jwt(k)]
+          if not candidates:
+              candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
           if not candidates:
               candidates = [k for k in items if str(k.get('type','')).lower() == 'secret']
           if not candidates:
