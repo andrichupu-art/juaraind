@@ -121,15 +121,22 @@ async function openClientWithRetry(acc: { email: string; password: string; imap_
     return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|Failed to established connection|Failed to receive greeting/i.test(m);
   };
   let lastError: unknown;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  // Jeda diperpanjang (1,5 dtk / 4 dtk / 9 dtk, total 4 percobaan): pada
+  // 2026-12-28 pukul 16:20-16:31 WIB server mail menolak koneksi baru
+  // (ECONNREFUSED) 44-95x per menit selama belasan menit karena dibanjiri,
+  // sehingga jendela retry lama (3 percobaan dalam ~3,5 dtk) selalu habis
+  // sebelum server mau menerima lagi. Jendela ~15 detik memberi peluang
+  // jauh lebih besar untuk aksi user (terutama hapus) tetap berhasil.
+  const RETRY_DELAYS_MS = [1500, 4000, 9000];
+  for (let attempt = 1; attempt <= RETRY_DELAYS_MS.length + 1; attempt++) {
     try {
       return await openClient(acc);
     } catch (err) {
       lastError = err;
-      if (attempt >= 3 || !isRetryableConnectError(err)) throw err;
-      const delayMs = attempt === 1 ? 1000 : 2500;
+      if (attempt > RETRY_DELAYS_MS.length || !isRetryableConnectError(err)) throw err;
+      const delayMs = RETRY_DELAYS_MS[attempt - 1];
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`email-imap: koneksi IMAP ke ${acc.email} gagal (percobaan ${attempt}/3): ${msg} — tunggu ${delayMs} ms lalu coba lagi`);
+      console.warn(`email-imap: koneksi IMAP ke ${acc.email} gagal (percobaan ${attempt}/${RETRY_DELAYS_MS.length + 1}): ${msg} — tunggu ${delayMs} ms lalu coba lagi`);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
@@ -273,6 +280,32 @@ function scheduleListCacheRefresh(account_id: string, folder: string, requestedP
   if (runtime?.waitUntil) runtime.waitUntil(promise);
 }
 
+// Pengaman refresh latar: sebelumnya SETIAP request list yang kena cache
+// langsung menjadwalkan refresh IMAP baru, tanpa jeda dan tanpa penggabungan.
+// Karena frontend memanggil list berulang (prefetch semua akun, polling,
+// revalidasi), satu akun bisa membuka koneksi IMAP baru berkali-kali per
+// menit — dan pada 2026-12-28 sore tercatat 44-95 kegagalan koneksi per
+// menit yang sebagian besar berasal dari refresh latar yang menumpuk ini,
+// membanjiri server mail yang sama yang dibutuhkan aksi user (hapus/baca).
+// Sekarang: satu refresh per akun+folder dalam satu waktu (digabung), dan
+// jeda minimum 45 detik antar-refresh untuk kunci yang sama.
+const LIST_REFRESH_INFLIGHT = new Set<string>();
+const LIST_REFRESH_LAST_START = new Map<string, number>();
+const LIST_REFRESH_MIN_INTERVAL_MS = 45_000;
+function scheduleListCacheRefreshCoalesced(account_id: string, folder: string, requestedPage: number, pageSize: number) {
+  const key = account_id + '|' + folder + '|' + requestedPage + '|' + pageSize;
+  if (LIST_REFRESH_INFLIGHT.has(key)) return;
+  const now = Date.now();
+  const last = LIST_REFRESH_LAST_START.get(key);
+  if (last !== undefined && now - last < LIST_REFRESH_MIN_INTERVAL_MS) return;
+  LIST_REFRESH_LAST_START.set(key, now);
+  LIST_REFRESH_INFLIGHT.add(key);
+  const promise = refreshListCacheInBackground(account_id, folder, requestedPage, pageSize)
+    .finally(() => { LIST_REFRESH_INFLIGHT.delete(key); });
+  const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+  if (runtime?.waitUntil) runtime.waitUntil(promise);
+}
+
 // Jalur cepat cache isi pesan: payload action 'read' yang sudah dihangatkan
 // poll worker (atau baca langsung sebelumnya) disimpan di
 // email_message_cache. Hit di sini berarti membuka isi email cukup membaca
@@ -327,6 +360,19 @@ async function markSeenInBackground(account_id: string, folder: string, uid: num
 function scheduleBackground(promise: Promise<unknown>) {
   const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
   if (runtime?.waitUntil) runtime.waitUntil(promise);
+}
+
+// Pengaman yang sama untuk penandaan \Seen di latar: satu penandaan per
+// akun+folder+uid dalam satu waktu, supaya klik berulang pada pesan yang
+// sama tidak membuka koneksi IMAP berkali-kali.
+const SEEN_INFLIGHT = new Set<string>();
+function scheduleMarkSeenCoalesced(account_id: string, folder: string, uid: number) {
+  const key = account_id + '|' + folder + '|' + uid;
+  if (SEEN_INFLIGHT.has(key)) return;
+  SEEN_INFLIGHT.add(key);
+  const promise = markSeenInBackground(account_id, folder, uid)
+    .finally(() => { SEEN_INFLIGHT.delete(key); });
+  scheduleBackground(promise);
 }
 
 function specialUseLabel(mbox: { path: string; name?: string; specialUse?: string }) {
@@ -468,7 +514,7 @@ Deno.serve(async (req: Request) => {
           // melewati TTL, refresh latar dijalankan segera (dan request
           // berikutnya yang datang setelah refresh selesai akan melihat
           // email baru), sedangkan akun lain memakai refresh latar biasa.
-          scheduleListCacheRefresh(account_id, folder, requestedPage, pageSize);
+          scheduleListCacheRefreshCoalesced(account_id, folder, requestedPage, pageSize);
           return jsonResponse(cachedRow.payload);
         }
       }
@@ -489,7 +535,7 @@ Deno.serve(async (req: Request) => {
       if (Number.isInteger(readUid) && readUid > 0) {
         const cached = await getCachedMessage(account_id, readFolder, readUid);
         if (cached) {
-          if (!peek) scheduleBackground(markSeenInBackground(account_id, readFolder, readUid));
+          if (!peek) scheduleMarkSeenCoalesced(account_id, readFolder, readUid);
           return jsonResponse({ message: cached });
         }
       }

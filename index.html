@@ -2704,6 +2704,24 @@ async function invokeMailImap(body,opts={}){
   if(data?.error)throw new Error(data.error);
   return data;
 }
+// Versi dengan percobaan ulang sekali, KHUSUS untuk error koneksi yang
+// menyatakan permintaan belum dijalankan sama sekali (server menolak
+// koneksi IMAP, mis. ECONNREFUSED saat server mail sibuk). Karena server
+// menyatakan email tidak berubah, percobaan ulang aman — tidak ada risiko
+// hapus/kirim ganda. Ini yang menyelamatkan aksi user seperti hapus email
+// yang sebelumnya langsung gagal total saat server mail sedang menolak
+// koneksi selama belasan detik.
+const MAIL_NOT_EXECUTED_RE=/Permintaan belum dijalankan|menolak\/menunda koneksi/i;
+async function invokeMailImapWithConnRetry(body,opts={}){
+  try{
+    return await invokeMailImap(body,opts);
+  }catch(err){
+    if(opts.retry===false || !MAIL_NOT_EXECUTED_RE.test(err?.message||'')) throw err;
+    console.warn('Koneksi IMAP ditolak server (permintaan belum dijalankan) — coba lagi sekali setelah jeda:',err.message);
+    await new Promise(r=>setTimeout(r,6000));
+    return await invokeMailImap(body,opts);
+  }
+}
 
 async function invokeMailImapBinary(body){
   const call=async()=>{
@@ -3060,7 +3078,7 @@ async function deleteSelectedMail(){
   let failCount=0;
   for(const uid of uids){
     try{
-      await invokeMailImap({action:'delete',account_id:MAIL_ACTIVE,folder:MAIL_FOLDER,uid});
+      await invokeMailImapWithConnRetry({action:'delete',account_id:MAIL_ACTIVE,folder:MAIL_FOLDER,uid});
       MAIL_SELECTED.delete(uid);
       if(MAIL_OPEN===uid){ MAIL_OPEN=null; $('#mailRead').innerHTML=renderMailEmptyState('Belum ada email dipilih', 'Klik salah satu email untuk membaca isinya.'); }
     }catch(err){ console.error(err); failCount++; }
@@ -3372,7 +3390,7 @@ async function deleteMailMessage(uid){
   if(!await customConfirm(confirmMsg,{okLabel:inTrash?'Ya, Hapus Permanen':'Ya, Pindahkan'}))return;
   const btn=$('#btnMailDelete'); if(btn){ btn.disabled=true; btn.textContent='Menghapus…'; }
   try{
-    await invokeMailImap({action:'delete',account_id:MAIL_ACTIVE,folder:MAIL_FOLDER,uid});
+    await invokeMailImapWithConnRetry({action:'delete',account_id:MAIL_ACTIVE,folder:MAIL_FOLDER,uid});
     MAIL_SELECTED.delete(uid);
     if(MAIL_OPEN===uid){
       MAIL_OPEN=null;
