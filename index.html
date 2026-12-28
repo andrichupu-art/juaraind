@@ -2945,6 +2945,14 @@ function renderMailList(){
     if(e.target.closest('.mi-check')||e.target.closest('.mi-quick-del'))return;
     openMailMessage(parseInt(el.dataset.uid));
   }));
+  // Prefetch intip: kursor/fokus menyentuh item -> ambil isi di latar
+  // (mode peek server: TIDAK menandai terbaca) supaya klik berikutnya
+  // langsung render dari cache lokal. Dilewati bila sudah ter-cache.
+  $('#mailList').querySelectorAll('.mail-item').forEach(el=>{
+    const prefetch=()=>prefetchMailMessage(MAIL_ACTIVE,MAIL_FOLDER,parseInt(el.dataset.uid));
+    el.addEventListener('mouseenter',prefetch);
+    el.addEventListener('focusin',prefetch);
+  });
   $('#mailList').querySelectorAll('.mi-check').forEach(cb=>cb.addEventListener('change', ()=>{
     const uid=parseInt(cb.dataset.uid);
     if(cb.checked)MAIL_SELECTED.add(uid); else MAIL_SELECTED.delete(uid);
@@ -2955,6 +2963,43 @@ function renderMailList(){
     deleteMailMessage(parseInt(b.dataset.uid));
   }));
   updateBulkDeleteBtn();
+  scheduleMailListPrefetch();
+}
+
+// Prefetch isi pesan (mode peek): mengisi cache lokal browser tanpa
+// menandai pesan terbaca. Server tetap menulis email_message_cache, jadi
+// perangkat lain ikut terbantu. Dibatasi: satu per satu, hanya yang belum
+// ada di cache lokal, dan dibatalkan diam-diam bila akun/folder berubah.
+const MAIL_PREFETCH_INFLIGHT=new Set();
+async function prefetchMailMessage(accountId,folder,uid){
+  if(!accountId||!uid)return;
+  if(mailMsgCacheGet(accountId,folder,uid))return;
+  const key=mailMsgCacheKey(accountId,folder,uid);
+  if(MAIL_PREFETCH_INFLIGHT.has(key))return;
+  MAIL_PREFETCH_INFLIGHT.add(key);
+  try{
+    const data=await invokeMailImap({action:'read',account_id:accountId,folder,uid,peek:true});
+    const msg=data?.message;
+    if(msg && typeof msg==='object')mailMsgCacheSet(accountId,folder,uid,msg);
+  }catch{ /* prefetch gagal tidak masalah: klik tetap memuat dari server */ }
+  finally{ MAIL_PREFETCH_INFLIGHT.delete(key); }
+}
+// Setelah daftar tampil, hangatkan diam-diam isi beberapa email teratas
+// yang belum ter-cache (maks 3, jeda antar-email) agar klik pertama pun
+// kemungkinan besar sudah instan. Tidak mengubah tampilan sama sekali.
+let MAIL_LIST_PREFETCH_TIMER=null;
+function scheduleMailListPrefetch(){
+  clearTimeout(MAIL_LIST_PREFETCH_TIMER);
+  MAIL_LIST_PREFETCH_TIMER=setTimeout(async()=>{
+    const accountId=MAIL_ACTIVE, folder=MAIL_FOLDER;
+    const targets=(MAIL_MSGS||[]).slice(0,3).map(m=>m.uid)
+      .filter(uid=>!mailMsgCacheGet(accountId,folder,uid));
+    for(const uid of targets){
+      if(accountId!==MAIL_ACTIVE||folder!==MAIL_FOLDER)return;
+      await prefetchMailMessage(accountId,folder,uid);
+      await new Promise(r=>setTimeout(r,600));
+    }
+  },1200);
 }
 
 function renderMailPagination(totalPages){
@@ -3024,7 +3069,19 @@ async function openMailMessage(uid){
   // Cache isi lokal: hit langsung render tanpa menunggu jaringan/IMAP.
   // Isi immutable per UID, jadi aman dipakai ulang. Miss -> server.
   const cachedMsg=mailMsgCacheGet(accountId,folder,uid);
-  if(!cachedMsg)$('#mailRead').innerHTML='<div class="mail-empty">Memuat pesan…</div>';
+  if(!cachedMsg){
+    // Header instan: subjek/pengirim/tanggal sudah ada di data daftar,
+    // tampilkan seketika (tanpa menunggu isi) dengan indikator kecil.
+    const listMsg=(MAIL_MSGS||[]).find(x=>x.uid===uid);
+    const hdrSubject=listMsg?.subject||'(tanpa subjek)';
+    const hdrFrom=sentFolder?(listMsg?.to||'-'):(listMsg?.from||'-');
+    $('#mailRead').innerHTML=`
+      <div class="mail-read-hd">
+        <h4>${escapeHtml(hdrSubject)}</h4>
+        <div class="mail-read-meta"><span class="mi-avatar">${escapeHtml(mailInitial(hdrFrom))}</span><span><b>${escapeHtml(hdrFrom)}</b> · ${fmtMailDate(listMsg?.date)}</span></div>
+      </div>
+      <div class="mail-empty">Memuat isi pesan…</div>`;
+  }
   try{
     let msg=cachedMsg;
     if(!msg){

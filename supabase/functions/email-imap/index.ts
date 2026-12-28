@@ -427,13 +427,17 @@ Deno.serve(async (req: Request) => {
     // dikembalikan (milidetik) dan penandaan \Seen dilakukan di latar.
     // Cache miss jatuh ke jalur IMAP di bawah, yang hasilnya ditulis balik
     // ke cache agar pembukaan berikutnya instan.
+    // Mode peek (prefetch frontend): isi dikembalikan & di-cache TANPA
+    // menandai \Seen — pesan hanya benar-benar "dibaca" saat admin
+    // mengkliknya (request read biasa).
     if (action === 'read') {
       const readFolder = typeof body.folder === 'string' && body.folder ? body.folder : 'INBOX';
       const readUid = Number(body.uid);
+      const peek = body.peek === true;
       if (Number.isInteger(readUid) && readUid > 0) {
         const cached = await getCachedMessage(account_id, readFolder, readUid);
         if (cached) {
-          scheduleBackground(markSeenInBackground(account_id, readFolder, readUid));
+          if (!peek) scheduleBackground(markSeenInBackground(account_id, readFolder, readUid));
           return jsonResponse({ message: cached });
         }
       }
@@ -593,6 +597,7 @@ Deno.serve(async (req: Request) => {
       const folder = body.folder || 'INBOX';
       const uid = body.uid;
       if (!uid) return jsonResponse({ error: 'uid wajib diisi.' }, 400);
+      const peek = body.peek === true;
       const lock = await client.getMailboxLock(folder);
       let result: Record<string, unknown> | null = null;
       try {
@@ -604,10 +609,12 @@ Deno.serve(async (req: Request) => {
         // Builder bersama dengan poll worker: payload identik, sehingga isi
         // yang dihangatkan poll worker bisa dipakai langsung di jalur cepat.
         result = await buildMessageReadPayload(client, Number(uid), fetched);
-        try {
-          await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
-        } catch (flagErr) {
-          console.error('Gagal menandai pesan sebagai sudah dibaca:', flagErr);
+        if (!peek) {
+          try {
+            await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
+          } catch (flagErr) {
+            console.error('Gagal menandai pesan sebagai sudah dibaca:', flagErr);
+          }
         }
       } finally {
         lock.release();
