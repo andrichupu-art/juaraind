@@ -133,6 +133,55 @@ Deno.serve(async (req: Request) => {
       const unseen = Number(status.unseen) || 0;
       const total = Number(status.messages) || 0;
       const now = new Date().toISOString();
+      // Hangatkan cache daftar bersama (halaman 1 INBOX, page_size 10 —
+      // sama dengan MAIL_PAGE_SIZE frontend) memakai koneksi IMAP yang
+      // sudah terbuka ini. Dengan begitu pembukaan daftar email pertama di
+      // browser/device mana pun dijawab dari email_list_cache dalam
+      // hitungan milidetik, bukan menunggu handshake IMAP yang lambat.
+      // Kegagalan penghangatan tidak menggagalkan polling badge.
+      try {
+        const pageSize = 10;
+        const lock = await client.getMailboxLock('INBOX');
+        try {
+          const messages: Array<Record<string, unknown>> = [];
+          if (total > 0) {
+            const to = total;
+            const from = Math.max(1, to - pageSize + 1);
+            for await (const msg of client.fetch(`${from}:${to}`, { envelope: true, flags: true, uid: true })) {
+              const fromAddr = msg.envelope?.from?.[0];
+              const toAddr = msg.envelope?.to?.[0];
+              messages.push({
+                uid: msg.uid,
+                subject: msg.envelope?.subject || '',
+                from: fromAddr ? (fromAddr.name ? `${fromAddr.name} <${fromAddr.address || ''}>` : (fromAddr.address || '')) : '',
+                to: toAddr ? (toAddr.name ? `${toAddr.name} <${toAddr.address || ''}>` : (toAddr.address || '')) : '',
+                date: msg.envelope?.date || null,
+                seen: msg.flags?.has?.('\\Seen') || false,
+              });
+            }
+          }
+          messages.sort((a, b) => new Date(b.date as string).getTime() - new Date(a.date as string).getTime());
+          const { error: cacheError } = await admin.from('email_list_cache').upsert({
+            account_id: accountId,
+            folder: 'INBOX',
+            page: 1,
+            page_size: pageSize,
+            payload: {
+              messages,
+              total,
+              page: 1,
+              page_size: pageSize,
+              total_pages: Math.max(1, Math.ceil(total / pageSize)),
+            },
+            updated_at: now,
+          }, { onConflict: 'account_id,folder,page,page_size' });
+          if (cacheError) console.warn('Gagal menghangatkan cache daftar email:', accountId, cacheError.message);
+        } finally {
+          lock.release();
+        }
+      } catch (warmErr) {
+        console.warn('Penghangatan cache daftar email gagal:', accountId, warmErr instanceof Error ? warmErr.message : String(warmErr));
+      }
       const { data: currentState, error: readStateError } = await admin
         .from('email_unread_states')
         .select('unseen, total, last_error, failures')

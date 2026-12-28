@@ -307,6 +307,74 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: 'page harus berupa bilangan bulat positif.' }, 400);
       }
       const query = typeof body.query === 'string' ? body.query.trim() : '';
+      // Cache daftar bersama di server (tabel email_list_cache): untuk
+      // daftar tanpa pencarian, kembalikan payload terakhir SEGERA dan
+      // segarkan di latar belakang lewat fetch IMAP di bawah. Server IMAP
+      // terukur lambat (TLS 3-8,5s + greeting s.d. 5,6s per koneksi dingin),
+      // jadi jalur cache ini membuat pembukaan pertama di browser/device
+      // mana pun instan; poll-worker juga menyegarkan cache ini berkala.
+      // Pencarian (query) selalu langsung ke IMAP dan tidak di-cache.
+      if (!query) {
+        const { data: cachedRow } = await admin
+          .from('email_list_cache')
+          .select('payload')
+          .eq('account_id', account_id)
+          .eq('folder', folder)
+          .eq('page', requestedPage)
+          .eq('page_size', pageSize)
+          .maybeSingle();
+        if (cachedRow?.payload) {
+          const payload = cachedRow.payload as Record<string, unknown>;
+          // Segarkan di latar belakang tanpa menunda respons: salin konteks
+          // request ini (klien IMAP yang sama) ke pekerjaan fire-and-forget.
+          const bgClient = client;
+          const bgBody = { folder, pageSize, requestedPage };
+          const refreshInBackground = async () => {
+            try {
+              const lock = await bgClient.getMailboxLock(bgBody.folder);
+              try {
+                const mailboxTotal = bgClient.mailbox && 'exists' in bgClient.mailbox ? bgClient.mailbox.exists : 0;
+                const totalPages = Math.max(1, Math.ceil(mailboxTotal / bgBody.pageSize));
+                const page = Math.min(bgBody.requestedPage, totalPages);
+                const fresh: Array<Record<string, unknown>> = [];
+                if (mailboxTotal > 0) {
+                  const to = mailboxTotal - (page - 1) * bgBody.pageSize;
+                  const from = Math.max(1, to - bgBody.pageSize + 1);
+                  for await (const msg of bgClient.fetch(`${from}:${to}`, { envelope: true, flags: true, uid: true })) {
+                    fresh.push({
+                      uid: msg.uid,
+                      subject: msg.envelope?.subject || '',
+                      from: formatAddr(msg.envelope?.from?.[0]),
+                      to: formatAddrList(msg.envelope?.to),
+                      date: msg.envelope?.date || null,
+                      seen: msg.flags?.has?.('\\Seen') || false,
+                    });
+                  }
+                }
+                fresh.sort((a, b) => new Date(b.date as string).getTime() - new Date(a.date as string).getTime());
+                await admin.from('email_list_cache').upsert({
+                  account_id,
+                  folder: bgBody.folder,
+                  page,
+                  page_size: bgBody.pageSize,
+                  payload: { messages: fresh, total: mailboxTotal, page, page_size: bgBody.pageSize, total_pages: totalPages },
+                  updated_at: new Date().toISOString(),
+                }, { onConflict: 'account_id,folder,page,page_size' });
+              } finally {
+                lock.release();
+              }
+            } catch (err) {
+              console.warn('email-imap: gagal menyegarkan cache daftar di latar:', err instanceof Error ? err.message : String(err));
+            }
+          };
+          // EdgeRuntime.waitUntil tersedia di Supabase Edge Functions; fallback
+          // ke fire-and-forget biasa bila tidak ada.
+          const bgPromise = refreshInBackground();
+          const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+          if (runtime?.waitUntil) runtime.waitUntil(bgPromise);
+          return jsonResponse(payload);
+        }
+      }
       const lock = await client.getMailboxLock(folder);
       const messages: Array<Record<string, unknown>> = [];
       let total = 0;
@@ -356,13 +424,24 @@ Deno.serve(async (req: Request) => {
         lock.release();
       }
       messages.sort((a, b) => new Date(b.date as string).getTime() - new Date(a.date as string).getTime());
-      return jsonResponse({
+      const payload = {
         messages,
         total,
         page,
         page_size: pageSize,
         total_pages: Math.max(1, Math.ceil(total / pageSize)),
-      });
+      };
+      if (!query) {
+        await admin.from('email_list_cache').upsert({
+          account_id,
+          folder,
+          page,
+          page_size: pageSize,
+          payload,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: 'account_id,folder,page,page_size' });
+      }
+      return jsonResponse(payload);
     }
 
     if (action === 'attachment') {
