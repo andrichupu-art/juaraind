@@ -1,0 +1,64 @@
+name: Warm Email List Cache
+
+# Pemanasan massal email_list_cache: memanggil Edge Function email-cache-warm
+# per batch (offset/limit) memakai SUPABASE_ACCESS_TOKEN yang sama dengan
+# workflow deploy. Jalankan manual dari tab Actions dengan offset sesuai
+# batch yang diinginkan; ulangi dengan offset berikutnya sampai done=true.
+
+on:
+  workflow_dispatch:
+    inputs:
+      offset:
+        description: 'Offset awal batch (indeks akun terurut email)'
+        required: true
+        default: '0'
+        type: string
+      limit:
+        description: 'Jumlah akun per panggilan (maks 50)'
+        required: true
+        default: '25'
+        type: string
+      force:
+        description: 'Abaikan cache segar <10 menit (true/false)'
+        required: false
+        default: 'false'
+        type: string
+
+jobs:
+  warm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+    steps:
+      - name: Set up Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Call email-cache-warm batch
+        run: |
+          set -euo pipefail
+          echo "Membuat API key sementara untuk project..."
+          KEYS_JSON=$(supabase projects api-keys --project-ref lbnsteamnwxietquhmvn --output json)
+          SERVICE_KEY=$(echo "$KEYS_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(next(k['api_key'] for k in d if k.get('type')=='service_role'))")
+          if [ -z "$SERVICE_KEY" ]; then
+            echo "Service role key tidak ditemukan."
+            exit 1
+          fi
+          OFFSET='${{ inputs.offset }}'
+          LIMIT='${{ inputs.limit }}'
+          FORCE='${{ inputs.force }}'
+          if [ "$FORCE" = "true" ]; then FORCE_JSON=true; else FORCE_JSON=false; fi
+          echo "Memanggil email-cache-warm offset=$OFFSET limit=$LIMIT force=$FORCE ..."
+          curl -sS -m 290 -X POST \
+            "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-cache-warm" \
+            -H "Authorization: Bearer $SERVICE_KEY" \
+            -H "apikey: $SERVICE_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"offset\": $OFFSET, \"limit\": $LIMIT, \"force\": $FORCE_JSON}" \
+            | tee /tmp/warm-result.json
+          echo ""
+          echo "=== Ringkasan batch ==="
+          python3 -c "import json; d=json.load(open('/tmp/warm-result.json')); print({k: d.get(k) for k in ['offset','processed','warmed','skipped_fresh','failed','total_accounts','next_offset','done']})"
