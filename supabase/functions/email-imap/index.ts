@@ -150,10 +150,13 @@ const connectionPoolPending = new Map<string, Promise<ImapFlow>>();
 const POOL_IDLE_MS = 5 * 60 * 1000;
 const POOL_MAX_ENTRIES = 32;
 const POOL_EVICT_MIN_IDLE_MS = 60 * 1000;
-// Batas usia cache daftar untuk akun watch_notif: email baru ke akun yang
-// dipantau tidak boleh menunggu cache basi. Di atas TTL ini, list untuk akun
-// watch diambil langsung dari IMAP (dan cache ditulis ulang), bukan disajikan
-// dari email_list_cache. Akun non-watch tetap memakai cache + refresh latar.
+// Batas usia cache daftar untuk akun watch_notif: di atas TTL ini, list untuk
+// akun watch MEMICU refresh latar yang agresif (bukan menyajikan cache basi
+// apa adanya). Daftar tetap langsung dikembalikan dari cache agar layar
+// tidak kosong menunggu IMAP — email baru tetap masuk lewat refresh latar
+// itu dan siklus poll worker, tanpa membuat pembukaan daftar menunggu
+// handshake IMAP yang lambat (terukur 62-129 dtk sampai 546/500 pada
+// 2026-12-28 saat jalur langsung dipakai untuk akun watch).
 const LIST_CACHE_TTL_WATCH_MS = 45_000;
 
 function closePooledConnection(account_id: string, entry: PooledConnection) {
@@ -459,13 +462,14 @@ Deno.serve(async (req: Request) => {
               .maybeSingle();
             watchAccount = accRow?.watch_notif === true;
           }
-          if (!watchAccount) {
-            scheduleListCacheRefresh(account_id, folder, requestedPage, pageSize);
-            return jsonResponse(cachedRow.payload);
-          }
-          // Akun watch dengan cache lebih tua dari TTL: jangan sajikan daftar
-          // basi — jatuh ke pengambilan IMAP langsung di bawah, yang hasilnya
-          // ditulis kembali ke cache.
+          // Semua akun (termasuk watch) langsung disajikan dari cache:
+          // membuka daftar tidak boleh menunggu IMAP. Bedanya hanya pada
+          // urgensi refresh latar di bawah — untuk akun watch yang cache-nya
+          // melewati TTL, refresh latar dijalankan segera (dan request
+          // berikutnya yang datang setelah refresh selesai akan melihat
+          // email baru), sedangkan akun lain memakai refresh latar biasa.
+          scheduleListCacheRefresh(account_id, folder, requestedPage, pageSize);
+          return jsonResponse(cachedRow.payload);
         }
       }
     }
