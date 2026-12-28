@@ -1,6 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { ImapFlow } from 'npm:imapflow@1.0.98';
 import { requireAdmin } from '../_shared/auth.ts';
+import { buildMessageReadPayload } from '../_shared/email-message.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -142,12 +143,14 @@ Deno.serve(async (req: Request) => {
       try {
         const pageSize = 10;
         const lock = await client.getMailboxLock('INBOX');
+        const warmUids: number[] = [];
         try {
           const messages: Array<Record<string, unknown>> = [];
           if (total > 0) {
             const to = total;
             const from = Math.max(1, to - pageSize + 1);
             for await (const msg of client.fetch(`${from}:${to}`, { envelope: true, flags: true, uid: true })) {
+              warmUids.push(msg.uid);
               const fromAddr = msg.envelope?.from?.[0];
               const toAddr = msg.envelope?.to?.[0];
               messages.push({
@@ -178,6 +181,39 @@ Deno.serve(async (req: Request) => {
           if (cacheError) console.warn('Gagal menghangatkan cache daftar email:', accountId, cacheError.message);
         } finally {
           lock.release();
+        }
+        // Hangatkan cache ISI 10 pesan teratas halaman 1 memakai koneksi
+        // yang sama, supaya klik baca email dijawab dari email_message_cache
+        // dalam hitungan milidetik, bukan menunggu unduhan isi lewat IMAP
+        // dingin. Isi pesan immutable per UID, jadi aman disimpan. Pesan
+        // yang belum pernah di-cache saja yang diambil; kegagalan satu
+        // pesan tidak menggagalkan yang lain maupun polling badge.
+        if (warmUids.length) {
+          const { data: existingRows } = await admin
+            .from('email_message_cache')
+            .select('uid')
+            .eq('account_id', accountId)
+            .eq('folder', 'INBOX')
+            .in('uid', warmUids);
+          const alreadyCached = new Set((existingRows || []).map((r) => Number(r.uid)));
+          const missingUids = warmUids.filter((uid) => !alreadyCached.has(uid));
+          for (const uid of missingUids) {
+            try {
+              const fetched = await client.fetchOne(String(uid), { envelope: true, bodyStructure: true }, { uid: true });
+              if (!fetched?.bodyStructure) continue;
+              const payload = await buildMessageReadPayload(client, uid, fetched);
+              const { error: msgCacheError } = await admin.from('email_message_cache').upsert({
+                account_id: accountId,
+                folder: 'INBOX',
+                uid,
+                payload,
+                updated_at: now,
+              }, { onConflict: 'account_id,folder,uid' });
+              if (msgCacheError) console.warn('Gagal menghangatkan cache isi email:', accountId, uid, msgCacheError.message);
+            } catch (msgWarmErr) {
+              console.warn('Penghangatan cache isi email gagal:', accountId, uid, msgWarmErr instanceof Error ? msgWarmErr.message : String(msgWarmErr));
+            }
+          }
         }
       } catch (warmErr) {
         console.warn('Penghangatan cache daftar email gagal:', accountId, warmErr instanceof Error ? warmErr.message : String(warmErr));

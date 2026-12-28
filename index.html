@@ -1992,6 +1992,54 @@ function mailFoldersCacheSet(accountId,folders){
   MAIL_FOLDERS_CACHE.set(String(accountId),{at:Date.now(),folders});
   mailCachePersist();
 }
+// Cache ISI pesan lokal: payload action 'read' disimpan per akun|folder|uid.
+// Isi pesan immutable per UID, jadi entri tidak pernah basi selama pesan
+// masih ada di folder yang sama. Dibatasi jumlah entri + ukuran agar tidak
+// memenuhi localStorage (payload berisi HTML + gambar inline base64).
+// Cache miss tetap ke server, yang kini juga punya email_message_cache.
+const MAIL_MSG_CACHE_KEY='juara-mail-msg-cache-v1';
+const MAIL_MSG_CACHE_MAX_ENTRIES=60;
+const MAIL_MSG_CACHE_MAX_CHARS=4000000;
+const MAIL_MSG_CACHE=new Map();
+let mailMsgCacheHydrated=false;
+function mailMsgCacheHydrate(){
+  if(mailMsgCacheHydrated)return; mailMsgCacheHydrated=true;
+  try{
+    const raw=localStorage.getItem(MAIL_MSG_CACHE_KEY);
+    if(raw) for(const [k,e] of Object.entries(JSON.parse(raw)||{})){
+      if(e && e.data) MAIL_MSG_CACHE.set(k,e);
+    }
+  }catch{ /* localStorage tidak tersedia: cache memori saja */ }
+}
+function mailMsgCachePersist(){
+  try{ localStorage.setItem(MAIL_MSG_CACHE_KEY,JSON.stringify(Object.fromEntries(MAIL_MSG_CACHE))); }catch{ /* kuota penuh/privat: abaikan */ }
+}
+function mailMsgCacheKey(accountId,folder,uid){ return [accountId,folder,uid].join('|'); }
+function mailMsgCacheGet(accountId,folder,uid){
+  mailMsgCacheHydrate();
+  const e=MAIL_MSG_CACHE.get(mailMsgCacheKey(accountId,folder,uid));
+  return e?.data||null;
+}
+function mailMsgCacheSet(accountId,folder,uid,msg){
+  mailMsgCacheHydrate();
+  if(!msg || typeof msg!=='object')return;
+  let serialized='';
+  try{ serialized=JSON.stringify(msg); }catch{ return; }
+  if(serialized.length>MAIL_MSG_CACHE_MAX_CHARS)return;
+  MAIL_MSG_CACHE.set(mailMsgCacheKey(accountId,folder,uid),{at:Date.now(),data:msg});
+  while(MAIL_MSG_CACHE.size>MAIL_MSG_CACHE_MAX_ENTRIES){
+    const oldestKey=MAIL_MSG_CACHE.keys().next().value;
+    if(oldestKey===undefined)break;
+    MAIL_MSG_CACHE.delete(oldestKey);
+  }
+  mailMsgCachePersist();
+}
+function mailMsgCacheInvalidateAccount(accountId){
+  mailMsgCacheHydrate();
+  const prefix=String(accountId)+'|';
+  for(const k of [...MAIL_MSG_CACHE.keys()]) if(k.startsWith(prefix)) MAIL_MSG_CACHE.delete(k);
+  mailMsgCachePersist();
+}
 // Prefetch INBOX akun lain di latar belakang (satu per satu, jeda 2,5 detik)
 // supaya akun yang belum pernah dibuka ikut ter-cache. Hanya mengisi cache;
 // tidak mengubah tampilan. Dibatalkan diam-diam bila akun berubah.
@@ -2957,6 +3005,8 @@ async function deleteSelectedMail(){
     }catch(err){ console.error(err); failCount++; }
   }
   mailListCacheInvalidateAccount(MAIL_ACTIVE);
+  // Isi pesan yang baru dihapus/dipindah tidak boleh disajikan dari cache lokal.
+  mailMsgCacheInvalidateAccount(MAIL_ACTIVE);
   await loadMailList(MAIL_ACTIVE,MAIL_FOLDER,MAIL_PAGE);
   const okMsg=inTrash?'dihapus permanen':'dipindahkan ke Sampah';
   if(failCount) toast(`${uids.length-failCount} email ${okMsg}, ${failCount} gagal`,'err');
@@ -2971,11 +3021,18 @@ async function openMailMessage(uid){
   const sentFolder=MAIL_FOLDERS.find(f=>f.path===folder)?.name==='Terkirim';
   MAIL_OPEN=uid;
   renderMailList();
-  $('#mailRead').innerHTML='<div class="mail-empty">Memuat pesan…</div>';
+  // Cache isi lokal: hit langsung render tanpa menunggu jaringan/IMAP.
+  // Isi immutable per UID, jadi aman dipakai ulang. Miss -> server.
+  const cachedMsg=mailMsgCacheGet(accountId,folder,uid);
+  if(!cachedMsg)$('#mailRead').innerHTML='<div class="mail-empty">Memuat pesan…</div>';
   try{
-    const data=await invokeMailImap({action:'read',account_id:accountId,folder,uid});
+    let msg=cachedMsg;
+    if(!msg){
+      const data=await invokeMailImap({action:'read',account_id:accountId,folder,uid});
+      msg=data?.message;
+      if(msg && typeof msg==='object')mailMsgCacheSet(accountId,folder,uid,msg);
+    }
     if(requestId!==MAIL_READ_REQUEST_ID || accountId!==MAIL_ACTIVE || folder!==MAIL_FOLDER || MAIL_OPEN!==uid)return;
-    const msg=data?.message;
     if(!msg || typeof msg!=='object')throw new Error('Isi email tidak diterima dari server. Coba muat ulang daftar email.');
     const attachments=msg.attachments||[];
     const canDownload=att=>att.downloadable??(typeof att.content==='string');

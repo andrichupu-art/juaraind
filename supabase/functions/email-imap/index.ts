@@ -13,6 +13,7 @@ import { ImapFlow } from 'npm:imapflow@1.0.98';
 import { Buffer } from 'node:buffer';
 import { requireAdmin } from '../_shared/auth.ts';
 import {
+  buildMessageReadPayload,
   getMessageParts,
   isWithinAttachmentLimits,
   MAX_ATTACHMENT_BYTES,
@@ -236,6 +237,62 @@ function scheduleListCacheRefresh(account_id: string, folder: string, requestedP
   if (runtime?.waitUntil) runtime.waitUntil(promise);
 }
 
+// Jalur cepat cache isi pesan: payload action 'read' yang sudah dihangatkan
+// poll worker (atau baca langsung sebelumnya) disimpan di
+// email_message_cache. Hit di sini berarti membuka isi email cukup membaca
+// satu baris DB (milidetik) — tidak menunggu handshake IMAP yang lambat.
+// Isi pesan immutable per UID dalam folder, jadi cache tidak pernah basi
+// selama UID masih menunjuk pesan yang sama; penghapusan folder dibersihkan
+// lewat invalidasi di action delete.
+async function getCachedMessage(account_id: string, folder: string, uid: number) {
+  const { data, error } = await admin
+    .from('email_message_cache')
+    .select('payload')
+    .eq('account_id', account_id)
+    .eq('folder', folder)
+    .eq('uid', uid)
+    .maybeSingle();
+  if (error) {
+    console.warn('email-imap: baca email_message_cache gagal, lanjut ke IMAP:', error.message);
+    return null;
+  }
+  return (data?.payload ?? null) as Record<string, unknown> | null;
+}
+
+async function putCachedMessage(account_id: string, folder: string, uid: number, payload: Record<string, unknown>) {
+  const { error } = await admin.from('email_message_cache').upsert({
+    account_id,
+    folder,
+    uid,
+    payload,
+    updated_at: new Date().toISOString(),
+  }, { onConflict: 'account_id,folder,uid' });
+  if (error) console.warn('email-imap: tulis email_message_cache gagal:', error.message);
+}
+
+// Tandai \Seen di latar setelah cache hit: respons tidak menunggu IMAP,
+// tetapi status terbaca di server tetap ter-update untuk kunjungan berikut.
+// Kegagalan hanya dicatat — pesan tetap bisa dibuka dari cache.
+async function markSeenInBackground(account_id: string, folder: string, uid: number) {
+  try {
+    const acc = await getAccount(account_id);
+    const bgClient = await getPooledClient(account_id, acc);
+    const lock = await bgClient.getMailboxLock(folder);
+    try {
+      await bgClient.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
+    } finally {
+      lock.release();
+    }
+  } catch (err) {
+    console.warn('email-imap: tandai \\Seen di latar gagal:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function scheduleBackground(promise: Promise<unknown>) {
+  const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+  if (runtime?.waitUntil) runtime.waitUntil(promise);
+}
+
 function specialUseLabel(mbox: { path: string; name?: string; specialUse?: string }) {
   const use = mbox.specialUse;
   if (isSentMailbox(mbox)) return 'Terkirim';
@@ -361,6 +418,23 @@ Deno.serve(async (req: Request) => {
         } else if (cachedRow?.payload) {
           scheduleListCacheRefresh(account_id, folder, requestedPage, pageSize);
           return jsonResponse(cachedRow.payload);
+        }
+      }
+    }
+
+    // Jalur cepat cache isi pesan: sama seperti cache daftar, periksa
+    // email_message_cache SEBELUM membuka koneksi IMAP. Cache hit langsung
+    // dikembalikan (milidetik) dan penandaan \Seen dilakukan di latar.
+    // Cache miss jatuh ke jalur IMAP di bawah, yang hasilnya ditulis balik
+    // ke cache agar pembukaan berikutnya instan.
+    if (action === 'read') {
+      const readFolder = typeof body.folder === 'string' && body.folder ? body.folder : 'INBOX';
+      const readUid = Number(body.uid);
+      if (Number.isInteger(readUid) && readUid > 0) {
+        const cached = await getCachedMessage(account_id, readFolder, readUid);
+        if (cached) {
+          scheduleBackground(markSeenInBackground(account_id, readFolder, readUid));
+          return jsonResponse({ message: cached });
         }
       }
     }
@@ -527,81 +601,9 @@ Deno.serve(async (req: Request) => {
           return jsonResponse({ error: 'Struktur isi email tidak tersedia dari server IMAP.' }, 502);
         }
 
-        const structure = fetched.bodyStructure as MessageStructure;
-        const parts = getMessageParts(structure);
-        let bodyContent = '';
-        let html = '';
-        if (parts.body) {
-          const downloadedBody = await client.download(String(uid), parts.body.part, {
-            uid: true,
-            maxBytes: MAX_EMAIL_BODY_BYTES,
-          });
-          if (downloadedBody?.content && typeof downloadedBody.content[Symbol.asyncIterator] === 'function') {
-            const bodyBuffer = await collectDownload(downloadedBody.content, MAX_EMAIL_BODY_BYTES);
-            bodyContent = decodeBodyText(bodyBuffer, parts.body.parameters?.charset);
-            if (parts.body.type.toLowerCase() === 'text/html') html = bodyContent;
-          }
-        }
-        if (!html && bodyContent) {
-          html = `<pre style="white-space:pre-wrap;font-family:inherit">${escapeHtml(bodyContent)}</pre>`;
-        }
-        if (!parts.body && !bodyContent) {
-          bodyContent = parts.attachments.length
-            ? '(Email ini tidak memiliki bagian teks yang dapat ditampilkan.)'
-            : '(tidak ada isi)';
-        }
-
-        let capturedAttachmentBytes = 0;
-        for (const attachment of parts.relatedImages) {
-          const cid = attachment.id?.replace(/^<|>$/g, '');
-          if (!cid || !new RegExp(`cid:${cid.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}`, 'i').test(html)) continue;
-          if (!isWithinAttachmentLimits(
-            attachment.size,
-            capturedAttachmentBytes,
-            MAX_TOTAL_ATTACHMENT_BYTES,
-          )) continue;
-          const downloaded = await client.download(String(uid), attachment.part, {
-            uid: true,
-            maxBytes: Math.min(MAX_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES - capturedAttachmentBytes),
-          });
-          const content = downloaded?.content &&
-              typeof downloaded.content[Symbol.asyncIterator] === 'function'
-            ? await collectDownload(
-              downloaded.content,
-              Math.min(MAX_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES - capturedAttachmentBytes),
-            )
-            : undefined;
-          if (content) capturedAttachmentBytes += content.byteLength;
-          if (cid && content) {
-            const escapedCid = cid.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
-            const mime = attachment.type.toLowerCase() || guessImageMime(partFilename(attachment)) ||
-              'application/octet-stream';
-            html = html.replace(
-              new RegExp(`cid:${escapedCid}`, 'gi'),
-              `data:${mime};base64,${Buffer.from(content).toString('base64')}`,
-            );
-          }
-        }
-
-        const attachmentsOut = parts.attachments.map((part) => ({
-          part: part.part,
-          filename: partFilename(part) || 'lampiran',
-          content_type: part.type || 'application/octet-stream',
-          size: part.size || 0,
-          downloadable: isWithinAttachmentLimits(part.size, 0),
-        }));
-
-        result = {
-          subject: fetched.envelope?.subject || '',
-          from: formatAddr(fetched.envelope?.from?.[0]),
-          from_email: fetched.envelope?.from?.[0]?.address || '',
-          to: formatAddrList(fetched.envelope?.to),
-          date: fetched.envelope?.date || null,
-          html: html || null,
-          text: bodyContent,
-          message_id: fetched.envelope?.messageId || '',
-          attachments: attachmentsOut,
-        };
+        // Builder bersama dengan poll worker: payload identik, sehingga isi
+        // yang dihangatkan poll worker bisa dipakai langsung di jalur cepat.
+        result = await buildMessageReadPayload(client, Number(uid), fetched);
         try {
           await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
         } catch (flagErr) {
@@ -610,6 +612,9 @@ Deno.serve(async (req: Request) => {
       } finally {
         lock.release();
       }
+      // Tulis balik ke cache isi agar pembukaan berikutnya (perangkat lain
+      // sekalipun) langsung milidetik tanpa menunggu IMAP dingin.
+      if (result) await putCachedMessage(account_id, folder, Number(uid), result);
       return jsonResponse({ message: result });
     }
 
@@ -633,6 +638,15 @@ Deno.serve(async (req: Request) => {
       } finally {
         lock.release();
       }
+      // Pesan keluar dari folder ini (hapus permanen atau pindah ke Sampah):
+      // buang cache isinya supaya UID yang sama di folder ini tidak pernah
+      // menyajikan isi lama. UID di Sampah adalah UID baru di folder tujuan,
+      // jadi tidak berbagi kunci dengan baris ini.
+      await admin.from('email_message_cache')
+        .delete()
+        .eq('account_id', account_id)
+        .eq('folder', folder)
+        .eq('uid', Number(uid));
       return jsonResponse({ ok: true });
     }
 
