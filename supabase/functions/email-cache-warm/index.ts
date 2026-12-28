@@ -39,7 +39,7 @@ async function decryptPassword(encoded: string): Promise<string> {
   if (keyBytes.length !== 32) throw new Error('EMAIL_ENC_KEY harus 32 byte.');
   const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
   const combined = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
-  const iv = combined.slice(12);
+  const iv = combined.slice(0, 12);
   const cipher = combined.slice(12);
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
   return new TextDecoder().decode(plain);
