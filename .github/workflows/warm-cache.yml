@@ -23,6 +23,11 @@ on:
         required: false
         default: 'false'
         type: string
+      folders_only:
+        description: 'Hanya folder khusus sidebar (Spam/Terkirim/Sampah/Draf/Arsip), lewati INBOX (true/false)'
+        required: false
+        default: 'false'
+        type: string
 
 jobs:
   warm:
@@ -79,15 +84,17 @@ jobs:
           OFFSET='${{ inputs.offset }}'
           LIMIT='${{ inputs.limit }}'
           FORCE='${{ inputs.force }}'
+          FOLDERS_ONLY='${{ inputs.folders_only }}'
           if [ "$FORCE" = "true" ]; then FORCE_JSON=true; else FORCE_JSON=false; fi
-          echo "Memanggil email-cache-warm offset=$OFFSET limit=$LIMIT force=$FORCE ..."
+          if [ "$FOLDERS_ONLY" = "true" ]; then FOLDERS_JSON=true; else FOLDERS_JSON=false; fi
+          echo "Memanggil email-cache-warm offset=$OFFSET limit=$LIMIT force=$FORCE folders_only=$FOLDERS_ONLY ..."
           curl -sS -m 290 -X POST \
             "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-cache-warm" \
             -H "Authorization: Bearer $SERVICE_KEY" \
             -H "apikey: $SERVICE_KEY" \
             -H "Content-Type: application/json" \
-            -d "{\"offset\": $OFFSET, \"limit\": $LIMIT, \"force\": $FORCE_JSON}" \
+            -d "{\"offset\": $OFFSET, \"limit\": $LIMIT, \"force\": $FORCE_JSON, \"folders_only\": $FOLDERS_JSON}" \
             | tee /tmp/warm-result.json
           echo ""
           echo "=== Ringkasan batch ==="
-          python3 -c "import json; d=json.load(open('/tmp/warm-result.json')); print({k: d.get(k) for k in ['offset','processed','warmed','skipped_fresh','failed','total_accounts','next_offset','done']})"
+          python3 -c "import json; d=json.load(open('/tmp/warm-result.json')); print({k: d.get(k) for k in ['offset','processed','folders_only','warmed','skipped_fresh','failed','total_accounts','next_offset','done']})"

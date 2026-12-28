@@ -1,6 +1,9 @@
 // Edge Function: email-cache-warm
-// Menghangatkan tabel email_list_cache (INBOX halaman 1, page_size 10 —
-// sama dengan MAIL_PAGE_SIZE frontend) untuk SEMUA akun email, per batch.
+// Menghangatkan tabel email_list_cache halaman 1 (page_size 10 — sama
+// dengan MAIL_PAGE_SIZE frontend) untuk SEMUA akun email, per batch.
+// Selain INBOX, folder khusus sidebar (Spam, Terkirim, Sampah, Draf,
+// Arsip) ikut dihangatkan memakai SATU koneksi IMAP per akun, supaya
+// klik folder mana pun di navbar samping langsung dijawab dari cache.
 //
 // Dipakai untuk penghangatan massal sekali jalan: poll-worker normal hanya
 // memproses 12 akun per siklus sehingga dengan 223 akun, cache bersama baru
@@ -8,16 +11,18 @@
 // panggilan (default 25 akun, konkurensi 3 koneksi IMAP) dan mengembalikan
 // offset batch berikutnya; pemanggil memanggilnya berulang sampai selesai.
 //
-// Body: { offset?: number, limit?: number, force?: boolean }
+// Body: { offset?: number, limit?: number, force?: boolean, folders_only?: boolean }
 //   offset  indeks awal dari daftar akun terurut (default 0)
 //   limit   jumlah akun per panggilan (default 25, maks 50)
 //   force   abaikan cache yang masih segar <10 menit (default false)
+//   folders_only  hanya folder khusus (lewati INBOX yang sudah hangat)
 //
 // Auth: admin (JWT admin) atau service_role — sama seperti email-poll-worker.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { ImapFlow } from 'npm:imapflow@1.0.98';
 import { requireAdmin } from '../_shared/auth.ts';
+import { isSentMailbox, isTrashMailbox, type MailboxInfo } from '../_shared/mailbox.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -70,6 +75,87 @@ function formatAddr(a?: { name?: string; address?: string }): string {
 const PAGE_SIZE = 10;
 const FRESH_MS = 10 * 60 * 1000;
 
+function formatAddrList(list?: Array<{ name?: string; address?: string }>): string {
+  if (!list?.length) return '';
+  return list.map((a) => formatAddr(a)).filter(Boolean).join(', ');
+}
+
+// Folder khusus sidebar selain INBOX. Deteksi memakai specialUse dari
+// server bila tersedia, fallback ke nama/path yang umum dipakai provider
+// (selaras _shared/mailbox.ts dan label di email-imap).
+function isSpecialFolder(mbox: MailboxInfo): boolean {
+  if (mbox.path === 'INBOX') return false;
+  if (isSentMailbox(mbox) || isTrashMailbox(mbox)) return true;
+  const use = mbox.specialUse;
+  if (use === '\\Junk' || use === '\\Drafts' || use === '\\Archive') return true;
+  const name = (mbox.name || '').trim().toLowerCase();
+  const segments = mbox.path.split(/[/.]/).map((s) => s.trim().toLowerCase());
+  const known = ['spam', 'junk', 'draf', 'draft', 'drafts', 'arsip', 'archive'];
+  return known.includes(name) || segments.some((s) => known.includes(s));
+}
+
+type WarmTarget = { path: string; special: boolean };
+
+async function warmFolderPage(
+  client: ImapFlow,
+  accountId: string,
+  folderPath: string,
+  force = false,
+): Promise<'warmed' | 'skipped_fresh'> {
+  if (!force) {
+    const { data: existing } = await admin
+      .from('email_list_cache')
+      .select('updated_at')
+      .eq('account_id', accountId)
+      .eq('folder', folderPath)
+      .eq('page', 1)
+      .eq('page_size', PAGE_SIZE)
+      .maybeSingle();
+    if (existing?.updated_at && Date.now() - new Date(existing.updated_at as string).getTime() < FRESH_MS) {
+      return 'skipped_fresh';
+    }
+  }
+  const status = await client.status(folderPath, { unseen: true, messages: true });
+  const total = Number(status.messages) || 0;
+  const messages: Array<Record<string, unknown>> = [];
+  const lock = await client.getMailboxLock(folderPath);
+  try {
+    if (total > 0) {
+      const to = total;
+      const from = Math.max(1, to - PAGE_SIZE + 1);
+      for await (const msg of client.fetch(`${from}:${to}`, { envelope: true, flags: true, uid: true })) {
+        messages.push({
+          uid: msg.uid,
+          subject: msg.envelope?.subject || '',
+          from: formatAddr(msg.envelope?.from?.[0]),
+          to: formatAddrList(msg.envelope?.to),
+          date: msg.envelope?.date || null,
+          seen: msg.flags?.has?.('\\Seen') || false,
+        });
+      }
+    }
+  } finally {
+    lock.release();
+  }
+  messages.sort((a, b) => new Date(b.date as string).getTime() - new Date(a.date as string).getTime());
+  const { error: upsertError } = await admin.from('email_list_cache').upsert({
+    account_id: accountId,
+    folder: folderPath,
+    page: 1,
+    page_size: PAGE_SIZE,
+    payload: {
+      messages,
+      total,
+      page: 1,
+      page_size: PAGE_SIZE,
+      total_pages: Math.max(1, Math.ceil(total / PAGE_SIZE)),
+    },
+    updated_at: new Date().toISOString(),
+  }, { onConflict: 'account_id,folder,page,page_size' });
+  if (upsertError) throw new Error(upsertError.message);
+  return 'warmed';
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method tidak didukung.' }, 405);
@@ -98,11 +184,13 @@ Deno.serve(async (req: Request) => {
   let offset = 0;
   let limit = 25;
   let force = false;
+  let foldersOnly = false;
   try {
     const body = await req.json().catch(() => ({}));
     if (Number.isInteger(Number(body?.offset)) && Number(body.offset) >= 0) offset = Number(body.offset);
     if (Number.isInteger(Number(body?.limit)) && Number(body.limit) >= 1) limit = Math.min(Number(body.limit), 50);
     force = body?.force === true;
+    foldersOnly = body?.folders_only === true;
   } catch {
     // Body kosong: pakai default.
   }
@@ -129,21 +217,6 @@ Deno.serve(async (req: Request) => {
     const accountId = String(acc.id);
     let client: ImapFlow | null = null;
     try {
-      if (!force) {
-        const { data: existing } = await admin
-          .from('email_list_cache')
-          .select('updated_at')
-          .eq('account_id', accountId)
-          .eq('folder', 'INBOX')
-          .eq('page', 1)
-          .eq('page_size', PAGE_SIZE)
-          .maybeSingle();
-        if (existing?.updated_at && Date.now() - new Date(existing.updated_at as string).getTime() < FRESH_MS) {
-          skippedFresh++;
-          return;
-        }
-      }
-
       const password = await decryptPassword(String(acc.password_enc));
       client = new ImapFlow({
         host: String(acc.imap_host || 'toscana.id.rapidplex.com'),
@@ -159,47 +232,34 @@ Deno.serve(async (req: Request) => {
       });
       client.on('error', () => {});
       await client.connect();
-      const status = await client.status('INBOX', { unseen: true, messages: true });
-      const total = Number(status.messages) || 0;
 
-      const messages: Array<Record<string, unknown>> = [];
-      const lock = await client.getMailboxLock('INBOX');
+      // Satu koneksi IMAP menghangatkan semua folder target akun ini:
+      // INBOX (kecuali mode folders_only) + folder khusus sidebar.
+      const targets: WarmTarget[] = foldersOnly ? [] : [{ path: 'INBOX', special: false }];
       try {
-        if (total > 0) {
-          const to = total;
-          const from = Math.max(1, to - PAGE_SIZE + 1);
-          for await (const msg of client.fetch(`${from}:${to}`, { envelope: true, flags: true, uid: true })) {
-            messages.push({
-              uid: msg.uid,
-              subject: msg.envelope?.subject || '',
-              from: formatAddr(msg.envelope?.from?.[0]),
-              to: formatAddr(msg.envelope?.to?.[0]),
-              date: msg.envelope?.date || null,
-              seen: msg.flags?.has?.('\\Seen') || false,
-            });
-          }
+        const mailboxes = await client.list();
+        for (const mbox of mailboxes as unknown as MailboxInfo[]) {
+          if (isSpecialFolder(mbox)) targets.push({ path: mbox.path, special: true });
         }
-      } finally {
-        lock.release();
+      } catch {
+        // Gagal mendaftar folder: tetap hangatkan INBOX saja.
       }
-      messages.sort((a, b) => new Date(b.date as string).getTime() - new Date(a.date as string).getTime());
 
-      const { error: upsertError } = await admin.from('email_list_cache').upsert({
-        account_id: accountId,
-        folder: 'INBOX',
-        page: 1,
-        page_size: PAGE_SIZE,
-        payload: {
-          messages,
-          total,
-          page: 1,
-          page_size: PAGE_SIZE,
-          total_pages: Math.max(1, Math.ceil(total / PAGE_SIZE)),
-        },
-        updated_at: new Date().toISOString(),
-      }, { onConflict: 'account_id,folder,page,page_size' });
-      if (upsertError) throw new Error(upsertError.message);
-      warmed++;
+      for (const target of targets) {
+        try {
+          // force=true melewati pengecekan segar di warmFolderPage.
+          const result = await warmFolderPage(client, accountId, target.path, force);
+          if (result === 'warmed') warmed++;
+          else skippedFresh++;
+        } catch (folderErr) {
+          // Satu folder gagal (mis. timeout) tidak menggagalkan folder lain.
+          failures.push({
+            email: `${String(acc.email)} [${target.path}]`,
+            error: folderErr instanceof Error ? folderErr.message : String(folderErr),
+          });
+          failed++;
+        }
+      }
     } catch (err) {
       failed++;
       failures.push({
@@ -220,6 +280,7 @@ Deno.serve(async (req: Request) => {
   return jsonResponse({
     offset,
     processed: batch.length,
+    folders_only: foldersOnly,
     warmed,
     skipped_fresh: skippedFresh,
     failed,
