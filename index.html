@@ -3379,6 +3379,9 @@ async function deleteMailMessage(uid){
       $('#mailRead').innerHTML='<div class="mail-empty"><p>Pilih email untuk membaca</p></div>';
     }
     mailListCacheInvalidateAccount(MAIL_ACTIVE);
+    // Isi pesan yang baru dihapus/dipindah tidak boleh disajikan dari cache
+    // lokal — sama seperti jalur hapus massal (deleteSelectedMail).
+    mailMsgCacheInvalidateAccount(MAIL_ACTIVE);
     await loadMailList(MAIL_ACTIVE,MAIL_FOLDER,MAIL_PAGE);
     toast(inTrash?'Email dihapus permanen':'Email dipindahkan ke Sampah','ok');
   }catch(err){

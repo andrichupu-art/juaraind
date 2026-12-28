@@ -706,6 +706,26 @@ Deno.serve(async (req: Request) => {
         .eq('account_id', account_id)
         .eq('folder', folder)
         .eq('uid', Number(uid));
+      // Cache daftar untuk folder sumber WAJIB dibuang juga. Tanpa langkah
+      // ini, request list berikutnya langsung menyajikan payload lama dari
+      // email_list_cache (jalur cepat di atas) — pesan yang sudah berhasil
+      // dihapus/dipindah di server IMAP tetap muncul di layar, dan pengguna
+      // tidak melihat error apa pun karena operasi IMAP-nya sendiri sukses.
+      // Untuk pemindahan ke Sampah, cache daftar folder Sampah juga dibuang
+      // agar email yang baru masuk Sampah tidak menunggu refresh latar.
+      // Kegagalan invalidasi hanya dicatat: operasi hapus di server sudah
+      // berhasil dan tidak boleh dilaporkan gagal ke pengguna.
+      const foldersToInvalidate = new Set<string>([folder]);
+      if (trashMailbox && !isTrashMailbox(sourceMailbox)) foldersToInvalidate.add(trashMailbox.path);
+      for (const f of foldersToInvalidate) {
+        const { error: listCacheError } = await admin.from('email_list_cache')
+          .delete()
+          .eq('account_id', account_id)
+          .eq('folder', f);
+        if (listCacheError) {
+          console.warn('email-imap: invalidasi email_list_cache folder ' + f + ' gagal (abaikan):', listCacheError.message);
+        }
+      }
       return jsonResponse({ ok: true });
     }
 
