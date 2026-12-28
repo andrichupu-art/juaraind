@@ -182,50 +182,37 @@ Deno.serve(async (req: Request) => {
       } catch (warmErr) {
         console.warn('Penghangatan cache daftar email gagal:', accountId, warmErr instanceof Error ? warmErr.message : String(warmErr));
       }
-      const { data: currentState, error: readStateError } = await admin
-        .from('email_unread_states')
-        .select('unseen, total, last_error, failures')
-        .eq('account_id', accountId)
-        .maybeSingle();
-      if (readStateError) throw readStateError;
-      if (!currentState || currentState.unseen !== unseen || currentState.total !== total ||
-        currentState.last_error !== null || currentState.failures !== 0) {
-        const { error: stateError } = await admin
-          .from('email_unread_states')
-          .upsert({ account_id: accountId, unseen, total, checked_at: now, last_error: null, failures: 0 });
-        if (stateError) throw stateError;
-      }
-
-      // Interval akun non-watch 180s -> 300s: badge tetap segar dalam hitungan
-      // menit, beban koneksi IMAP latar berkurang ~40%.
-      const nextInterval = row.watch_notif ? 60_000 : 300_000;
-      const { error: queueError } = await admin
-        .from('email_poll_queue')
-        .update({ next_run_at: new Date(Date.now() + nextInterval).toISOString(), failures: 0, last_error: null, claimed_at: null, updated_at: now })
-        .eq('account_id', accountId);
-      if (queueError) throw queueError;
+      // Satu RPC atomik menggantikan baca-state + upsert state + update
+      // queue (3 request REST) menjadi 1 request — menurunkan volume log
+      // gateway tanpa mengubah perilaku: interval akun non-watch tetap
+      // 300s (watch 60s), badge tetap segar dalam hitungan menit.
+      const nextIntervalSeconds = row.watch_notif ? 60 : 300;
+      const { error: completeError } = await admin.rpc('complete_email_poll', {
+        p_account_id: accountId,
+        p_success: true,
+        p_unseen: unseen,
+        p_total: total,
+        p_interval_seconds: nextIntervalSeconds,
+      });
+      if (completeError) throw completeError;
       success++;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const nextFailures = failures + 1;
       const base = row.watch_notif ? 60_000 : 300_000;
       const delay = Math.min(base * Math.pow(2, nextFailures), 600_000);
-      const now = new Date().toISOString();
-      const { error: stateError } = await admin.from('email_unread_states').update({
-        checked_at: now,
-        last_error: message,
-        failures: nextFailures,
-      }).eq('account_id', accountId);
-      const { error: queueError } = await admin.from('email_poll_queue').update({
-        next_run_at: new Date(Date.now() + delay).toISOString(),
-        failures: nextFailures,
-        last_error: message,
-        claimed_at: null,
-        updated_at: now,
-      }).eq('account_id', accountId);
+      // Satu RPC atomik untuk jalur gagal juga (sebelumnya 2 request REST).
+      // Backoff tetap: min(base * 2^failures, 600s) — tidak berubah.
+      const { error: completeError } = await admin.rpc('complete_email_poll', {
+        p_account_id: accountId,
+        p_success: false,
+        p_failures: nextFailures,
+        p_error: message,
+        p_delay_seconds: Math.round(delay / 1000),
+      });
       failed++;
-      if (stateError || queueError) {
-        console.error('Gagal menyimpan status polling email:', accountId, stateError?.message || queueError?.message);
+      if (completeError) {
+        console.error('Gagal menyimpan status polling email:', accountId, completeError.message);
       }
       if (previousError !== message) {
         console.warn('Email poll failed:', accountId, message);
