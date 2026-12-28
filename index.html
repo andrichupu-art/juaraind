@@ -2700,7 +2700,10 @@ async function loadMailFolders(accountId=MAIL_ACTIVE){
   // Folder jarang berubah: pakai cache per akun bila masih segar (10 menit)
   // supaya perpindahan akun tidak menunggu panggilan 'folders' lagi.
   const cachedFolders=mailFoldersCacheGet(accountId);
-  if(cachedFolders){
+  // Cache berisi 1 folder (hanya INBOX) adalah cache keracunan: pernah
+  // tersimpan saat server menjawab kosong/gagal sekali, lalu membuat
+  // tombol folder lain hilang selama TTL. Perlakukan sebagai cache kosong.
+  if(cachedFolders && cachedFolders.length>1){
     if(requestId!==MAIL_FOLDER_REQUEST_ID || accountId!==MAIL_ACTIVE)return;
     renderMailFolders(cachedFolders,accountId);
     return;
@@ -2726,20 +2729,32 @@ async function loadMailFolders(accountId=MAIL_ACTIVE){
     renderMailFolders(provisionalFolders,accountId,true);
   }
   let folders=[{path:'INBOX',name:'Kotak Masuk'}];
+  let serverFoldersOk=false;
   try{
     const data=await invokeMailImap({action:'folders',accountId:accountId});
-    folders=(data?.folders?.length?data.folders:folders);
-    // FIX: urutan folder yang dikembalikan server IMAP tidak selalu menaruh INBOX
-    // di posisi pertama (kadang "Arsip"/folder lain lebih dulu), jadi daftar
-    // secara default menampilkan folder itu, bukan Kotak Masuk. Urutkan INBOX
-    // selalu di paling atas.
-    folders=[...folders].sort((a,b)=>(a.path==='INBOX'?-1:0)-(b.path==='INBOX'?-1:0));
-    mailFoldersCacheSet(accountId,folders);
+    if(data?.folders?.length){
+      folders=data.folders;
+      serverFoldersOk=true;
+      // FIX: urutan folder yang dikembalikan server IMAP tidak selalu menaruh INBOX
+      // di posisi pertama (kadang "Arsip"/folder lain lebih dulu), jadi daftar
+      // secara default menampilkan folder itu, bukan Kotak Masuk. Urutkan INBOX
+      // selalu di paling atas.
+      folders=[...folders].sort((a,b)=>(a.path==='INBOX'?-1:0)-(b.path==='INBOX'?-1:0));
+      // Hanya cache daftar asli dari server — JANGAN cache fallback
+      // satu folder, agar tidak mengunci tampilan hanya Kotak Masuk.
+      mailFoldersCacheSet(accountId,folders);
+    }
   }catch(err){
     console.error(err);
   }
   if(requestId!==MAIL_FOLDER_REQUEST_ID || accountId!==MAIL_ACTIVE)return;
-  renderMailFolders(folders,accountId);
+  if(serverFoldersOk){
+    renderMailFolders(folders,accountId);
+  }else{
+    // Server gagal/kosong: pertahankan tombol bawaan yang sudah digambar,
+    // jangan runtuh menjadi hanya Kotak Masuk.
+    renderMailFolders(provisionalFolders,accountId,true);
+  }
 }
 
 function renderMailFolders(folders,accountId,provisional=false){
