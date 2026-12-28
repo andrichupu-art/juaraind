@@ -2705,9 +2705,29 @@ async function loadMailFolders(accountId=MAIL_ACTIVE){
     renderMailFolders(cachedFolders,accountId);
     return;
   }
+  // Tombol folder digambar SEGERA dari set bawaan, tanpa menunggu server
+  // IMAP (3-15 detik saat koneksi dingin) — sebelumnya navbar samping
+  // kosong selama itu karena render menunggu jawaban 'folders'. Begitu
+  // daftar asli tiba, renderMailFolders menyesuaikannya (folder custom
+  // ditambahkan/dihilangkan sesuai server). Path folder bawaan di sini
+  // adalah path umum provider; bila klik terjadi sebelum daftar asli
+  // tiba, loadMailList tetap berjalan dan email-imap akan gagal membuka
+  // path yang tidak ada — klik ulang setelah tombol asli tampil akan
+  // memakai path yang benar.
+  const provisionalFolders=[
+    {path:'INBOX',name:'Kotak Masuk'},
+    {path:'INBOX.spam',name:'Spam'},
+    {path:'INBOX.Sent',name:'Terkirim'},
+    {path:'INBOX.Trash',name:'Sampah'},
+    {path:'INBOX.Drafts',name:'Draf'},
+    {path:'INBOX.Archive',name:'Arsip'},
+  ];
+  if(requestId===MAIL_FOLDER_REQUEST_ID && accountId===MAIL_ACTIVE){
+    renderMailFolders(provisionalFolders,accountId,true);
+  }
   let folders=[{path:'INBOX',name:'Kotak Masuk'}];
   try{
-    const data=await invokeMailImap({action:'folders',account_id:accountId});
+    const data=await invokeMailImap({action:'folders',accountId:accountId});
     folders=(data?.folders?.length?data.folders:folders);
     // FIX: urutan folder yang dikembalikan server IMAP tidak selalu menaruh INBOX
     // di posisi pertama (kadang "Arsip"/folder lain lebih dulu), jadi daftar
@@ -2722,11 +2742,33 @@ async function loadMailFolders(accountId=MAIL_ACTIVE){
   renderMailFolders(folders,accountId);
 }
 
-function renderMailFolders(folders,accountId){
+function renderMailFolders(folders,accountId,provisional=false){
   // FIX: Kotak Masuk (INBOX) selalu jadi folder default yang terpilih saat
   // akun dibuka/diganti, bukan folder terakhir yang kebetulan ada di urutan pertama.
+  // Render sementara (set bawaan sebelum server menjawab) TIDAK boleh
+  // mereset folder yang sedang dipilih pengguna.
+  if(provisional){
+    const nav=$('#mailFolderNav');
+    nav.innerHTML=folders.map(f=>`
+    <button data-folder="${escapeHtml(f.path)}" class="${f.path===MAIL_FOLDER?'active':''}">
+      ${folderIcon(f.name)}<span>${escapeHtml(f.name)}</span>
+    </button>`).join('');
+    nav.querySelectorAll('button').forEach(b=>b.addEventListener('click', ()=>{
+      if(b.dataset.folder===MAIL_FOLDER)return;
+      MAIL_FOLDER=b.dataset.folder; MAIL_OPEN=null; MAIL_PAGE=1;
+      clearTimeout(MAIL_SEARCH_TIMER);
+      MAIL_READ_REQUEST_ID++;
+      nav.querySelectorAll('button').forEach(x=>x.classList.toggle('active',x===b));
+      $('#mailRead').innerHTML=renderMailEmptyState('Belum ada email dipilih', 'Klik salah satu email untuk membaca isinya.');
+      loadMailList(accountId, MAIL_FOLDER, 1);
+    }));
+    return;
+  }
   MAIL_FOLDERS=folders;
-  MAIL_FOLDER=folders.some(f=>f.path==='INBOX')?'INBOX':(folders[0]?.path||'INBOX');
+  // Pertahankan folder yang sedang dibuka bila masih ada di daftar asli
+  // (mis. pengguna sempat klik Spam dari tombol sementara sebelum server
+  // menjawab); hanya reset ke INBOX bila folder terpilih tidak ada lagi.
+  MAIL_FOLDER=folders.some(f=>f.path===MAIL_FOLDER)?MAIL_FOLDER:(folders.some(f=>f.path==='INBOX')?'INBOX':(folders[0]?.path||'INBOX'));
   $('#mailFolderNav').innerHTML=folders.map(f=>`
     <button data-folder="${escapeHtml(f.path)}" class="${f.path===MAIL_FOLDER?'active':''}">
       ${folderIcon(f.name)}<span>${escapeHtml(f.name)}</span>
