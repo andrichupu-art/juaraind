@@ -2951,6 +2951,7 @@ function renderMailList(){
   $('#mailList').querySelectorAll('.mail-item').forEach(el=>{
     const prefetch=()=>prefetchMailMessage(MAIL_ACTIVE,MAIL_FOLDER,parseInt(el.dataset.uid));
     el.addEventListener('mouseenter',prefetch);
+    el.addEventListener('mousedown',prefetch);
     el.addEventListener('focusin',prefetch);
   });
   $('#mailList').querySelectorAll('.mi-check').forEach(cb=>cb.addEventListener('change', ()=>{
@@ -2969,20 +2970,32 @@ function renderMailList(){
 // Prefetch isi pesan (mode peek): mengisi cache lokal browser tanpa
 // menandai pesan terbaca. Server tetap menulis email_message_cache, jadi
 // perangkat lain ikut terbantu. Dibatasi: satu per satu, hanya yang belum
-// ada di cache lokal, dan dibatalkan diam-diam bila akun/folder berubah.
-const MAIL_PREFETCH_INFLIGHT=new Set();
-async function prefetchMailMessage(accountId,folder,uid){
-  if(!accountId||!uid)return;
-  if(mailMsgCacheGet(accountId,folder,uid))return;
+// ada di cache lokal. Promise yang sedang berjalan disimpan agar klik
+// memakai ulang request yang sama (bukan membuat request kedua yang
+// mengantre di belakangnya) — klik di tengah prefetch tinggal menunggu
+// promise yang sudah jalan, lalu langsung render.
+const MAIL_PREFETCH_INFLIGHT=new Map();
+function prefetchMailMessage(accountId,folder,uid){
+  if(!accountId||!uid)return Promise.resolve(mailMsgCacheGet(accountId,folder,uid));
+  const cached=mailMsgCacheGet(accountId,folder,uid);
+  if(cached)return Promise.resolve(cached);
   const key=mailMsgCacheKey(accountId,folder,uid);
-  if(MAIL_PREFETCH_INFLIGHT.has(key))return;
-  MAIL_PREFETCH_INFLIGHT.add(key);
-  try{
-    const data=await invokeMailImap({action:'read',account_id:accountId,folder,uid,peek:true});
-    const msg=data?.message;
-    if(msg && typeof msg==='object')mailMsgCacheSet(accountId,folder,uid,msg);
-  }catch{ /* prefetch gagal tidak masalah: klik tetap memuat dari server */ }
-  finally{ MAIL_PREFETCH_INFLIGHT.delete(key); }
+  const existing=MAIL_PREFETCH_INFLIGHT.get(key);
+  if(existing)return existing;
+  const promise=(async()=>{
+    try{
+      const data=await invokeMailImap({action:'read',account_id:accountId,folder,uid,peek:true});
+      const msg=data?.message;
+      if(msg && typeof msg==='object'){
+        mailMsgCacheSet(accountId,folder,uid,msg);
+        return msg;
+      }
+    }catch{ /* prefetch gagal tidak masalah: klik tetap memuat dari server */ }
+    return null;
+  })();
+  MAIL_PREFETCH_INFLIGHT.set(key,promise);
+  promise.finally(()=>{ if(MAIL_PREFETCH_INFLIGHT.get(key)===promise)MAIL_PREFETCH_INFLIGHT.delete(key); });
+  return promise;
 }
 // Setelah daftar tampil, hangatkan diam-diam isi beberapa email teratas
 // yang belum ter-cache (maks 3, jeda antar-email) agar klik pertama pun
@@ -3085,9 +3098,25 @@ async function openMailMessage(uid){
   try{
     let msg=cachedMsg;
     if(!msg){
-      const data=await invokeMailImap({action:'read',account_id:accountId,folder,uid});
-      msg=data?.message;
-      if(msg && typeof msg==='object')mailMsgCacheSet(accountId,folder,uid,msg);
+      // Pakai ulang prefetch peek yang mungkin sedang berjalan dari
+      // hover/mousedown (request yang sama, bukan antrian kedua). Bila
+      // promise itu selesai, isi sudah di cache lokal. Request 'read'
+      // biasa (tanpa peek) tetap dilakukan agar pesan ditandai terbaca
+      // di server — kini dijawab dari email_message_cache dalam
+      // milidetik karena prefetch sudah mengisinya.
+      const inflight=MAIL_PREFETCH_INFLIGHT.get(mailMsgCacheKey(accountId,folder,uid));
+      if(inflight){ try{ await inflight; }catch{ /* abaikan: lanjut ke read biasa */ } }
+      msg=mailMsgCacheGet(accountId,folder,uid);
+      if(!msg){
+        const data=await invokeMailImap({action:'read',account_id:accountId,folder,uid});
+        msg=data?.message;
+        if(msg && typeof msg==='object')mailMsgCacheSet(accountId,folder,uid,msg);
+      }else{
+        // Isi sudah ada dari prefetch: render sekarang juga. Penandaan
+        // terbaca dipanggil di latar (fire-and-forget) — server menjawab
+        // dari cache dalam milidetik dan menandai \Seen di latarnya juga.
+        invokeMailImap({action:'read',account_id:accountId,folder,uid}).catch(()=>{});
+      }
     }
     if(requestId!==MAIL_READ_REQUEST_ID || accountId!==MAIL_ACTIVE || folder!==MAIL_FOLDER || MAIL_OPEN!==uid)return;
     if(!msg || typeof msg!=='object')throw new Error('Isi email tidak diterima dari server. Coba muat ulang daftar email.');

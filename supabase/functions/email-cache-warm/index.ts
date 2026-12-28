@@ -23,6 +23,7 @@ import { createClient } from 'npm:@supabase/supabase-js@2';
 import { ImapFlow } from 'npm:imapflow@1.0.98';
 import { requireAdmin } from '../_shared/auth.ts';
 import { isSentMailbox, isTrashMailbox, type MailboxInfo } from '../_shared/mailbox.ts';
+import { buildMessageReadPayload } from '../_shared/email-message.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -156,6 +157,60 @@ async function warmFolderPage(
   return 'warmed';
 }
 
+// Hangatkan cache ISI 10 pesan teratas INBOX untuk satu akun memakai koneksi
+// yang sudah terbuka. Pesan yang sudah ada di email_message_cache dilewati,
+// jadi menjalankan ini massal aman dan idempoten. Isi tidak menandai pesan
+// terbaca (tidak ada messageFlagsAdd di sini).
+async function warmInboxBodies(
+  client: ImapFlow,
+  accountId: string,
+): Promise<{ warmed: number; skipped: number }> {
+  const status = await client.status('INBOX', { messages: true });
+  const total = Number(status.messages) || 0;
+  if (total <= 0) return { warmed: 0, skipped: 0 };
+  const lock = await client.getMailboxLock('INBOX');
+  const uids: number[] = [];
+  try {
+    const to = total;
+    const from = Math.max(1, to - PAGE_SIZE + 1);
+    for await (const msg of client.fetch(`${from}:${to}`, { uid: true })) {
+      uids.push(msg.uid);
+    }
+  } finally {
+    lock.release();
+  }
+  if (!uids.length) return { warmed: 0, skipped: 0 };
+  const { data: existingRows } = await admin
+    .from('email_message_cache')
+    .select('uid')
+    .eq('account_id', accountId)
+    .eq('folder', 'INBOX')
+    .in('uid', uids);
+  const already = new Set((existingRows || []).map((r) => Number(r.uid)));
+  let warmed = 0;
+  let skipped = 0;
+  for (const uid of uids) {
+    if (already.has(uid)) { skipped++; continue; }
+    try {
+      const fetched = await client.fetchOne(String(uid), { envelope: true, bodyStructure: true }, { uid: true });
+      if (!fetched?.bodyStructure) continue;
+      const payload = await buildMessageReadPayload(client, uid, fetched);
+      const { error } = await admin.from('email_message_cache').upsert({
+        account_id: accountId,
+        folder: 'INBOX',
+        uid,
+        payload,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'account_id,folder,uid' });
+      if (error) throw new Error(error.message);
+      warmed++;
+    } catch (err) {
+      console.warn('Gagal menghangatkan isi email:', accountId, uid, err instanceof Error ? err.message : String(err));
+    }
+  }
+  return { warmed, skipped };
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   if (req.method !== 'POST') return jsonResponse({ error: 'Method tidak didukung.' }, 405);
@@ -185,12 +240,16 @@ Deno.serve(async (req: Request) => {
   let limit = 25;
   let force = false;
   let foldersOnly = false;
+  let bodiesOnly = false;
+  let includeBodies = false;
   try {
     const body = await req.json().catch(() => ({}));
     if (Number.isInteger(Number(body?.offset)) && Number(body.offset) >= 0) offset = Number(body.offset);
     if (Number.isInteger(Number(body?.limit)) && Number(body.limit) >= 1) limit = Math.min(Number(body.limit), 50);
     force = body?.force === true;
     foldersOnly = body?.folders_only === true;
+    bodiesOnly = body?.bodies_only === true;
+    includeBodies = body?.include_bodies === true;
   } catch {
     // Body kosong: pakai default.
   }
@@ -210,6 +269,8 @@ Deno.serve(async (req: Request) => {
   const batch = accounts || [];
   let warmed = 0;
   let skippedFresh = 0;
+  let bodiesWarmed = 0;
+  let bodiesSkipped = 0;
   let failed = 0;
   const failures: Array<{ email: string; error: string }> = [];
 
@@ -232,6 +293,22 @@ Deno.serve(async (req: Request) => {
       });
       client.on('error', () => {});
       await client.connect();
+
+      // Mode bodies_only: hanya hangatkan cache ISI INBOX untuk batch ini.
+      if (bodiesOnly) {
+        try {
+          const r = await warmInboxBodies(client, accountId);
+          bodiesWarmed += r.warmed;
+          bodiesSkipped += r.skipped;
+        } catch (bodyErr) {
+          failures.push({
+            email: `${String(acc.email)} [INBOX bodies]`,
+            error: bodyErr instanceof Error ? bodyErr.message : String(bodyErr),
+          });
+          failed++;
+        }
+        return;
+      }
 
       // Satu koneksi IMAP menghangatkan semua folder target akun ini:
       // INBOX (kecuali mode folders_only) + folder khusus sidebar.
@@ -260,6 +337,19 @@ Deno.serve(async (req: Request) => {
           failed++;
         }
       }
+      if (includeBodies) {
+        try {
+          const r = await warmInboxBodies(client, accountId);
+          bodiesWarmed += r.warmed;
+          bodiesSkipped += r.skipped;
+        } catch (bodyErr) {
+          failures.push({
+            email: `${String(acc.email)} [INBOX bodies]`,
+            error: bodyErr instanceof Error ? bodyErr.message : String(bodyErr),
+          });
+          failed++;
+        }
+      }
     } catch (err) {
       failed++;
       failures.push({
@@ -281,8 +371,11 @@ Deno.serve(async (req: Request) => {
     offset,
     processed: batch.length,
     folders_only: foldersOnly,
+    bodies_only: bodiesOnly,
     warmed,
     skipped_fresh: skippedFresh,
+    bodies_warmed: bodiesWarmed,
+    bodies_skipped: bodiesSkipped,
     failed,
     failures: failures.slice(0, 10),
     total_accounts: totalAccounts ?? null,
