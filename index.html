@@ -1910,6 +1910,38 @@ let MAIL_WATCH_UNSEEN=new Map(), MAIL_WATCH_BASELINE=new Map(), MAIL_WATCH_TIMER
 let MAIL_WATCH_CHECKING=false;
 let MAIL_WATCH_REALTIME_CHANNEL=null, MAIL_WATCH_REALTIME_READY=false;
 let MAIL_SEARCH_TIMER=null;
+// Cache daftar email per akun+folder+halaman (stale-while-revalidate): saat
+// berpindah akun, daftar terakhir dari cache langsung ditampilkan, lalu data
+// segar dari server menimpanya di belakang layar. Ini membuat perpindahan
+// akun terasa instan meski koneksi IMAP dingin. Cache folder per akun juga
+// disimpan supaya panggilan 'folders' tidak perlu diulang setiap berpindah.
+// TTL daftar: 30 detik (setelah itu cache tetap dipakai untuk ditampilkan
+// dulu, tapi selalu ada revalidasi jaringan). TTL folder: 10 menit.
+const MAIL_LIST_CACHE_TTL_MS=30000, MAIL_FOLDERS_CACHE_TTL_MS=600000;
+const MAIL_LIST_CACHE=new Map(), MAIL_FOLDERS_CACHE=new Map();
+function mailListCacheKey(accountId,folder,page,query){ return [accountId,folder,page,query||''].join('|'); }
+function mailListCacheGet(key){
+  const e=MAIL_LIST_CACHE.get(key); if(!e) return null;
+  if(Date.now()-e.at>MAIL_LIST_CACHE_TTL_MS) MAIL_LIST_CACHE.delete(key);
+  return e;
+}
+function mailListCacheSet(key,data){
+  MAIL_LIST_CACHE.set(key,{at:Date.now(),data});
+  if(MAIL_LIST_CACHE.size>120){
+    const oldest=[...MAIL_LIST_CACHE.entries()].sort((a,b)=>a[1].at-b[1].at).slice(0,40);
+    oldest.forEach(([k])=>MAIL_LIST_CACHE.delete(k));
+  }
+}
+function mailListCacheInvalidateAccount(accountId){
+  const prefix=String(accountId)+'|';
+  for(const k of [...MAIL_LIST_CACHE.keys()]) if(k.startsWith(prefix)) MAIL_LIST_CACHE.delete(k);
+}
+function mailFoldersCacheGet(accountId){
+  const e=MAIL_FOLDERS_CACHE.get(String(accountId)); if(!e) return null;
+  if(Date.now()-e.at>MAIL_FOLDERS_CACHE_TTL_MS){ MAIL_FOLDERS_CACHE.delete(String(accountId)); return null; }
+  return e.folders;
+}
+function mailFoldersCacheSet(accountId,folders){ MAIL_FOLDERS_CACHE.set(String(accountId),{at:Date.now(),folders}); }
 const MAIL_WATCH_INTERVAL_MS=15000;
 const MAIL_WATCH_RECONCILE_INTERVAL_MS=60000;
 let MAIL_WATCH_LAST_SYNC_AT=0;
@@ -2262,6 +2294,7 @@ async function refreshMailListSilently(){
     if(document.hidden || accountId!==MAIL_ACTIVE || folder!==MAIL_FOLDER || listRequestId!==MAIL_LIST_REQUEST_ID)return;
     const newMsgs=data?.messages||[];
     if(typeof data?.total==='number') MAIL_INBOX_TOTAL=data.total;
+    mailListCacheSet(mailListCacheKey(accountId,folder,1,''),data);
     const changed=newMsgs.length!==MAIL_MSGS.length||
       newMsgs.some((m,i)=>!MAIL_MSGS[i]||MAIL_MSGS[i].uid!==m.uid||MAIL_MSGS[i].seen!==m.seen);
     MAIL_TOTAL_PAGES=Math.max(1,Number(data?.total_pages)||1);
@@ -2473,6 +2506,8 @@ async function deleteMailAccount(id){
     if(data?.error)throw new Error(data.error);
     toast('Akun email dihapus','ok');
     if(MAIL_ACTIVE===id)MAIL_ACTIVE=null;
+    mailListCacheInvalidateAccount(id);
+    MAIL_FOLDERS_CACHE.delete(String(id));
     loadMailAccounts();
   }catch(err){
     console.error(err);
@@ -2525,29 +2560,21 @@ $('#btnMailAccAdd').addEventListener('click', async ()=>{
   }
 });
 
-// FIX: cold-connect ke server IMAP (toscana.id.rapidplex.com) kadang lambat kirim
-// greeting dan kena timeout di Edge Function (lihat catatan di email-imap/index.ts),
-// tapi percobaan kedua hampir selalu berhasil dalam hitungan detik karena instance
-// function/koneksi sudah "hangat". Daripada langsung menampilkan error ke admin,
-// coba ulang sekali secara diam-diam dulu sebelum benar-benar dianggap gagal.
+// Retry cold-connect kini HANYA di server (openClientWithRetry di Edge
+// Function email-imap, 1x dengan timeout pendek). Dulu ada retry kedua di
+// frontend sehingga satu perpindahan akun yang gagal bisa menunggu belasan
+// detik (2 percobaan server x 2 percobaan frontend). Frontend sekarang
+// langsung menampilkan error; cache stale-while-revalidate menutup jeda ini
+// untuk perpindahan akun (data cache tetap tampil saat revalidasi gagal).
 async function invokeMailImap(body,opts={}){
-  const call=async()=>{
-    const {data,error}=await sb.functions.invoke('email-imap',{body});
-    if(error){
-      const requestError=new Error(await fnErrorMessage(error,'Gagal memanggil layanan email'));
-      requestError.status=error.context?.status||error.status;
-      throw requestError;
-    }
-    if(data?.error)throw new Error(data.error);
-    return data;
-  };
-  try{
-    return await call();
-  }catch(err){
-    if(opts.retry===false || err?.status===546 || (err?.status>=400 && err.status<500))throw err;
-    console.warn('email-imap gagal, mencoba ulang sekali (kemungkinan cold-connect):',err.message);
-    return await call();
+  const {data,error}=await sb.functions.invoke('email-imap',{body});
+  if(error){
+    const requestError=new Error(await fnErrorMessage(error,'Gagal memanggil layanan email'));
+    requestError.status=error.context?.status||error.status;
+    throw requestError;
   }
+  if(data?.error)throw new Error(data.error);
+  return data;
 }
 
 async function invokeMailImapBinary(body){
@@ -2593,6 +2620,14 @@ async function invokeMailImapBinary(body){
 
 async function loadMailFolders(accountId=MAIL_ACTIVE){
   const requestId=++MAIL_FOLDER_REQUEST_ID;
+  // Folder jarang berubah: pakai cache per akun bila masih segar (10 menit)
+  // supaya perpindahan akun tidak menunggu panggilan 'folders' lagi.
+  const cachedFolders=mailFoldersCacheGet(accountId);
+  if(cachedFolders){
+    if(requestId!==MAIL_FOLDER_REQUEST_ID || accountId!==MAIL_ACTIVE)return;
+    renderMailFolders(cachedFolders,accountId);
+    return;
+  }
   let folders=[{path:'INBOX',name:'Kotak Masuk'}];
   try{
     const data=await invokeMailImap({action:'folders',account_id:accountId});
@@ -2602,10 +2637,15 @@ async function loadMailFolders(accountId=MAIL_ACTIVE){
     // secara default menampilkan folder itu, bukan Kotak Masuk. Urutkan INBOX
     // selalu di paling atas.
     folders=[...folders].sort((a,b)=>(a.path==='INBOX'?-1:0)-(b.path==='INBOX'?-1:0));
+    mailFoldersCacheSet(accountId,folders);
   }catch(err){
     console.error(err);
   }
   if(requestId!==MAIL_FOLDER_REQUEST_ID || accountId!==MAIL_ACTIVE)return;
+  renderMailFolders(folders,accountId);
+}
+
+function renderMailFolders(folders,accountId){
   // FIX: Kotak Masuk (INBOX) selalu jadi folder default yang terpilih saat
   // akun dibuka/diganti, bukan folder terakhir yang kebetulan ada di urutan pertama.
   MAIL_FOLDERS=folders;
@@ -2635,11 +2675,27 @@ async function loadMailList(accountId=MAIL_ACTIVE, folder=MAIL_FOLDER, page=MAIL
     $('#mailPagination').style.visibility='hidden';
     return;
   }
-  $('#mailList').innerHTML='<div class="mail-empty">Memuat email…</div>';
+  const query=$('#mailSearch')?.value.trim()||'';
+  const cacheKey=mailListCacheKey(accountId,folder,MAIL_PAGE,query);
+  const cached=mailListCacheGet(cacheKey);
+  let showingStale=false;
+  if(cached){
+    // Stale-while-revalidate: tampilkan daftar terakhir SEGERA, lalu tetap
+    // revalidasi ke server di bawah. Kegagalan revalidasi tidak lagi
+    // mengosongkan layar — data cache tetap ditampilkan.
+    MAIL_MSGS=cached.data?.messages||[];
+    MAIL_PAGE=Math.max(1,Number(cached.data?.page)||MAIL_PAGE);
+    MAIL_TOTAL_PAGES=Math.max(1,Number(cached.data?.total_pages)||1);
+    if(folder==='INBOX' && MAIL_PAGE===1 && !query && typeof cached.data?.total==='number') MAIL_INBOX_TOTAL=cached.data.total;
+    renderMailList();
+    showingStale=true;
+  }else{
+    $('#mailList').innerHTML='<div class="mail-empty">Memuat email…</div>';
+  }
   try{
-    const query=$('#mailSearch')?.value.trim()||'';
     const data=await invokeMailImap({action:'list',account_id:accountId,folder,page:MAIL_PAGE,page_size:MAIL_PAGE_SIZE,query});
     if(requestId!==MAIL_LIST_REQUEST_ID || accountId!==MAIL_ACTIVE || folder!==MAIL_FOLDER)return;
+    mailListCacheSet(cacheKey,data);
     MAIL_MSGS=data?.messages||[];
     if(folder==='INBOX' && page===1 && !query && typeof data?.total==='number') MAIL_INBOX_TOTAL=data.total;
     MAIL_PAGE=Math.max(1,Number(data?.page)||1);
@@ -2648,8 +2704,10 @@ async function loadMailList(accountId=MAIL_ACTIVE, folder=MAIL_FOLDER, page=MAIL
   }catch(err){
     console.error(err);
     if(requestId!==MAIL_LIST_REQUEST_ID || accountId!==MAIL_ACTIVE || folder!==MAIL_FOLDER)return;
-    $('#mailList').innerHTML='<div class="mail-empty">Gagal memuat: '+escapeHtml(err.message)+'</div>';
-    $('#mailPagination').style.visibility='hidden';
+    if(!showingStale){
+      $('#mailList').innerHTML='<div class="mail-empty">Gagal memuat: '+escapeHtml(err.message)+'</div>';
+      $('#mailPagination').style.visibility='hidden';
+    }
   }
 }
 
@@ -2760,6 +2818,7 @@ async function deleteSelectedMail(){
       if(MAIL_OPEN===uid){ MAIL_OPEN=null; $('#mailRead').innerHTML=renderMailEmptyState('Belum ada email dipilih', 'Klik salah satu email untuk membaca isinya.'); }
     }catch(err){ console.error(err); failCount++; }
   }
+  mailListCacheInvalidateAccount(MAIL_ACTIVE);
   await loadMailList(MAIL_ACTIVE,MAIL_FOLDER,MAIL_PAGE);
   const okMsg=inTrash?'dihapus permanen':'dipindahkan ke Sampah';
   if(failCount) toast(`${uids.length-failCount} email ${okMsg}, ${failCount} gagal`,'err');
@@ -3035,6 +3094,7 @@ async function deleteMailMessage(uid){
       MAIL_OPEN=null;
       $('#mailRead').innerHTML='<div class="mail-empty"><p>Pilih email untuk membaca</p></div>';
     }
+    mailListCacheInvalidateAccount(MAIL_ACTIVE);
     await loadMailList(MAIL_ACTIVE,MAIL_FOLDER,MAIL_PAGE);
     toast(inTrash?'Email dihapus permanen':'Email dipindahkan ke Sampah','ok');
   }catch(err){
@@ -3055,16 +3115,23 @@ $('#mailAcc').addEventListener('change', ()=>{
   MAIL_LIST_REQUEST_ID++;
   MAIL_READ_REQUEST_ID++;
   updateBulkDeleteBtn();
-  $('#mailList').innerHTML='<div class="mail-empty">Memuat email…</div>';
   $('#mailRead').innerHTML='<div class="mail-empty"><p>Pilih email untuk membaca</p></div>';
-  loadMailFolders(accountId).then(()=>{
-    if(accountId===MAIL_ACTIVE)loadMailList(accountId, MAIL_FOLDER,1);
-  });
+  // Paralel (bukan berurutan): daftar INBOX langsung dimuat bersamaan dengan
+  // folder. loadMailList menampilkan cache akun ini seketika bila ada
+  // (stale-while-revalidate), jadi perpindahan terasa instan; bila belum ada
+  // cache, tampil "Memuat email…" seperti sebelumnya.
+  void loadMailFolders(accountId);
+  void loadMailList(accountId,'INBOX',1);
 });
 $('#btnMailRefresh').addEventListener('click', async ()=>{
   // Refresh manual wajib segera memeriksa seluruh akun untuk memperbarui badge,
   // bukan sekadar memuat ulang daftar akun yang sedang dibuka.
   writeMailLeader();
+  // Refresh manual = paksa ambil data segar: kosongkan cache daftar akun aktif
+  // dan cache foldernya agar tidak tertukar stale-while-revalidate.
+  mailListCacheInvalidateAccount(MAIL_ACTIVE);
+  MAIL_FOLDERS_CACHE.delete(String(MAIL_ACTIVE));
+  void loadMailFolders(MAIL_ACTIVE);
   await Promise.all([
     loadMailList(MAIL_ACTIVE,MAIL_FOLDER,MAIL_PAGE),
     checkMailNotifications(true)
@@ -3437,7 +3504,7 @@ $('#btnMailSend').addEventListener('click', async ()=>{
     if(data?.sent_saved===false) toast(`${replyContext?'Balasan':'Email'} terkirim, tetapi gagal disimpan di Terkirim: `+(data.sent_error||'alasan tidak diketahui'),'err');
     else toast(replyContext?'Balasan terkirim ✓':'Email terkirim ✓','ok');
     MC_ATTACHMENTS=[]; renderMcAttachments();
-    if(isSentFolder()) await loadMailList();
+    if(isSentFolder()){ mailListCacheInvalidateAccount(MAIL_ACTIVE); await loadMailList(); }
     $('#mailComposeModal').classList.remove('show');
     resetMailComposeMode();
   }catch(err){

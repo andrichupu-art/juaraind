@@ -66,22 +66,33 @@ Deno.serve(async (req: Request) => {
     // Cron sering mengirim body kosong.
   }
 
-  if (activeAccountId) {
-    await admin.from('email_poll_queue').update({
-      priority: 20,
-      next_run_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    }).eq('account_id', activeAccountId);
-  }
-
-  const limitRaw = 20;
+  // Akun yang sedang dibuka admin SENGAJA dilewati worker: daftar emailnya
+  // sudah dimuat langsung oleh frontend lewat email-imap, dan membuka koneksi
+  // IMAP kedua ke akun yang sama hanya berebut slot koneksi server mail dan
+  // memperlambat panggilan user. Badge akun aktif tetap akurat dari
+  // refreshMailListSilently/probe di frontend. Karena itu active_account_id
+  // TIDAK lagi diprioritaskan/dijadwalkan ulang di sini.
+  const limitRaw = 12;
   const { data: accounts, error: claimError } = await admin.rpc('claim_email_poll_accounts', {
     p_limit: limitRaw,
     p_force: force,
   });
   if (claimError) return jsonResponse({ error: claimError.message }, 500);
 
-  const queue = Array.isArray(accounts) ? accounts as Array<Record<string, unknown>> : [];
+  const claimed = Array.isArray(accounts) ? accounts as Array<Record<string, unknown>> : [];
+  const queue = activeAccountId
+    ? claimed.filter((row) => String(row.account_id) !== activeAccountId)
+    : claimed;
+  // Akun aktif yang terlanjur ter-claim dikembalikan ke antrean dengan
+  // claimed_at bersih supaya tidak terkunci menunggu stale-claim (10 menit).
+  const skippedActive = claimed.filter((row) => String(row.account_id) === activeAccountId);
+  if (skippedActive.length) {
+    await admin.from('email_poll_queue').update({
+      claimed_at: null,
+      next_run_at: new Date(Date.now() + 60_000).toISOString(),
+      updated_at: new Date().toISOString(),
+    }).eq('account_id', activeAccountId);
+  }
   const accountIds = queue.map((row) => String(row.account_id));
   const { data: queueStates, error: queueStatesError } = accountIds.length
     ? await admin.from('email_poll_queue').select('account_id, last_error').in('account_id', accountIds)
@@ -93,7 +104,10 @@ Deno.serve(async (req: Request) => {
   let success = 0;
   let failed = 0;
 
-  await runLimited(queue, 4, async (row) => {
+  // Konkurensi 4 -> 2: server mail cPanel membatasi koneksi bersamaan;
+  // lonjakan 4 koneksi IMAP baru tiap 15 detik ikut memperlambat
+  // cold-connect panggilan user di email-imap.
+  await runLimited(queue, 2, async (row) => {
     const accountId = String(row.account_id);
     const failures = Number(row.failures) || 0;
     const previousError = previousErrors.get(accountId) || null;
@@ -106,9 +120,9 @@ Deno.serve(async (req: Request) => {
         secure: true,
         auth: { user: String(row.email), pass: password },
         logger: false,
-        connectionTimeout: 12000,
-        greetingTimeout: 10000,
-        socketTimeout: 30000,
+        connectionTimeout: 5000,
+        greetingTimeout: 5000,
+        socketTimeout: 20000,
       });
       client.on('error', () => {});
       await client.connect();
@@ -131,7 +145,9 @@ Deno.serve(async (req: Request) => {
         if (stateError) throw stateError;
       }
 
-      const nextInterval = row.watch_notif ? 60_000 : 180_000;
+      // Interval akun non-watch 180s -> 300s: badge tetap segar dalam hitungan
+      // menit, beban koneksi IMAP latar berkurang ~40%.
+      const nextInterval = row.watch_notif ? 60_000 : 300_000;
       const { error: queueError } = await admin
         .from('email_poll_queue')
         .update({ next_run_at: new Date(Date.now() + nextInterval).toISOString(), failures: 0, last_error: null, claimed_at: null, updated_at: now })
@@ -141,7 +157,7 @@ Deno.serve(async (req: Request) => {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const nextFailures = failures + 1;
-      const base = row.watch_notif ? 60_000 : 180_000;
+      const base = row.watch_notif ? 60_000 : 300_000;
       const delay = Math.min(base * Math.pow(2, nextFailures), 600_000);
       const now = new Date().toISOString();
       const { error: stateError } = await admin.from('email_unread_states').update({

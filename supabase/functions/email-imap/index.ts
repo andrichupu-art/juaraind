@@ -74,9 +74,14 @@ async function openClient(acc: { email: string; password: string; imap_host: str
     secure: true,
     auth: { user: acc.email, pass: acc.password },
     logger: false,
-    connectionTimeout: 12000,
-    greetingTimeout: 10000,
-    socketTimeout: 30000,
+    // Timeout dipersingkat dari 12s/10s/30s: cold-connect yang macet kini
+    // gagal dalam ~5 detik lalu langsung dicoba ulang sekali (lihat
+    // openClientWithRetry), bukan menunggu belasan detik. socketTimeout
+    // tetap lebih besar dari greetingTimeout karena FETCH daftar email di
+    // mailbox besar bisa berjalan lebih lama dari greeting.
+    connectionTimeout: 5000,
+    greetingTimeout: 5000,
+    socketTimeout: 20000,
   });
   // Tanpa listener 'error', EventEmitter bisa melempar uncaught error saat
   // koneksi diputus server dan menjatuhkan seluruh isolate.
@@ -106,7 +111,10 @@ async function openClientWithRetry(acc: { email: string; password: string; imap_
 type PooledConnection = { client: ImapFlow; lastUsed: number };
 const connectionPool = new Map<string, PooledConnection>();
 const connectionPoolPending = new Map<string, Promise<ImapFlow>>();
-const POOL_IDLE_MS = 2 * 60 * 1000;
+// Idle pool diperpanjang 2 -> 5 menit: admin biasanya berpindah-pindah akun
+// dalam rentang itu, dan koneksi yang masih hidup jauh lebih cepat daripada
+// cold-connect. Server mail tetap melepas slot lewat LOGOUT saat eviction.
+const POOL_IDLE_MS = 5 * 60 * 1000;
 const POOL_MAX_ENTRIES = 32;
 const POOL_EVICT_MIN_IDLE_MS = 60 * 1000;
 
