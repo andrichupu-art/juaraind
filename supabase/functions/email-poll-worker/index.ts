@@ -73,7 +73,16 @@ Deno.serve(async (req: Request) => {
   const authHeader = req.headers.get('authorization') || '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
   const authorizedByServiceRole = serviceRoleKey && authHeader === `Bearer ${serviceRoleKey}`;
-  if (!authorizedByServiceRole) {
+  // Token pemicu khusus untuk scheduler eksternal (GitHub Actions terjadwal).
+  // Jalur Bearer service-role mentok di rotasi kunci proyek: kunci
+  // service_role yang dipakai di dalam fungsi bisa berbeda dari kunci proyek
+  // saat ini, sehingga pemicu eksternal yang membawa kunci proyek ditolak.
+  // Token ini adalah rahasia function tersendiri (POLL_TRIGGER_TOKEN) yang
+  // nilainya sama di GitHub secret pemanggil; ia hanya membuka siklus poll
+  // yang sama dengan yang sudah bisa dipicu admin dari frontend.
+  const pollTriggerToken = Deno.env.get('POLL_TRIGGER_TOKEN') || '';
+  const authorizedByTriggerToken = pollTriggerToken && authHeader === `Bearer ${pollTriggerToken}`;
+  if (!authorizedByServiceRole && !authorizedByTriggerToken) {
     const denied = await requireAdmin(req);
     if (denied) return denied;
   }

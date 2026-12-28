@@ -23,86 +23,30 @@ jobs:
     permissions:
       contents: read
     env:
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      # Token pemicu khusus (POLL_TRIGGER_TOKEN): nilainya sama dengan
+      # rahasia function email-poll-worker di Supabase. Jalur Bearer
+      # service_role proyek tidak dipakai di sini karena kunci di dalam
+      # fungsi bisa sudah terotasi terpisah dari kunci proyek.
+      POLL_TRIGGER_TOKEN: ${{ secrets.POLL_TRIGGER_TOKEN }}
     steps:
-      - name: Set up Supabase CLI
-        uses: supabase/setup-cli@v1
-        with:
-          version: 2.62.7
-
       - name: Call email-poll-worker (lite)
         run: |
           set -euo pipefail
-          supabase projects api-keys --project-ref lbnsteamnwxietquhmvn --output json > /tmp/keys.json 2>/tmp/keys.err || true
-          python3 - << 'PYEOF'
-          import json
-          try:
-              d = json.load(open('/tmp/keys.json'))
-          except Exception as e:
-              print('keys.json tidak valid:', e)
-              print(open('/tmp/keys.err').read()[:500])
-              raise SystemExit(1)
-          items = d if isinstance(d, list) else d.get('keys', [])
-          def pick(k):
-              return k.get('api_key') or k.get('key') or ''
-          import base64
-          def jwt_role(v):
-              if not v.startswith('eyJ'):
-                  return None
-              try:
-                  payload = v.split('.')[1]
-                  payload += '=' * (-len(payload) % 4)
-                  claims = json.loads(base64.urlsafe_b64decode(payload))
-                  return claims.get('role')
-              except Exception:
-                  return None
-          # Diagnostik aman: hanya metadata + panjang kunci + klaim role JWT,
-          # tidak pernah nilai kunci itu sendiri.
-          values = []
-          for k in items:
-              v = pick(k)
-              print({kk: k.get(kk) for kk in ['id','name','type','role','disabled'] if kk in k}, 'keylen=', len(v), 'jwt_role=', jwt_role(v))
-              if v:
-                  values.append(v)
-          def rank(v):
-              if jwt_role(v) == 'service_role':
-                  return 0
-              if v.startswith('eyJ'):
-                  return 1
-              if 'secret' in v:
-                  return 2
-              return 3
-          values = sorted(values, key=rank)
-          if not values:
-              raise SystemExit('Tidak ada kandidat kunci pada output CLI')
-          open('/tmp/candidates.txt','w').write('\n'.join(values))
-          print('kandidat kunci untuk dicoba:', len(values))
-          PYEOF
-          # Coba kandidat kunci satu per satu; yang diterima fungsi adalah
-          # kunci yang sama dengan SUPABASE_SERVICE_ROLE_KEY di dalam fungsi.
-          # --fail-with-body: respons error tetap terlihat di log.
-          OK=0
-          i=0
-          while IFS= read -r SERVICE_KEY; do
-            i=$((i+1))
-            [ -z "$SERVICE_KEY" ] && continue
-            echo "Mencoba kandidat kunci #$i ..."
-            if curl -sS --fail-with-body -m 120 -X POST \
-              "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-poll-worker" \
-              -H "Authorization: Bearer $SERVICE_KEY" \
-              -H "Content-Type: application/json" \
-              -H "apikey: $SERVICE_KEY" \
-              -d '{"lite": true}' | tee /tmp/poll-result.json; then
-              echo "Kandidat #$i diterima."
-              OK=1
-              break
-            fi
-            echo "Kandidat #$i ditolak, lanjut ke berikutnya."
-          done < /tmp/candidates.txt
-          if [ "$OK" != "1" ]; then
-            echo "Semua kandidat kunci ditolak."
+          if [ -z "${POLL_TRIGGER_TOKEN:-}" ]; then
+            echo "Secret POLL_TRIGGER_TOKEN belum diset di GitHub."
             exit 1
           fi
+          # Header apikey wajib diisi agar lolos gateway; nilainya adalah
+          # token pemicu yang sama — fungsi membandingkan Bearer dengan
+          # rahasia POLL_TRIGGER_TOKEN miliknya sendiri.
+          # --fail-with-body: kegagalan worker terlihat sebagai run gagal.
+          curl -sS --fail-with-body -m 120 -X POST \
+            "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-poll-worker" \
+            -H "Authorization: Bearer $POLL_TRIGGER_TOKEN" \
+            -H "Content-Type: application/json" \
+            -H "apikey: $POLL_TRIGGER_TOKEN" \
+            -d '{"lite": true}' \
+            | tee /tmp/poll-result.json
           echo ""
           python3 - << 'PYEOF'
           import json, sys
