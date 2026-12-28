@@ -2140,10 +2140,14 @@ async function loadMailAccounts(){
     MAIL_ACTIVE=MAIL_ACCOUNTS[0].id;
     MAIL_INBOX_TOTAL=null; MAIL_INBOX_PROBE_COUNT=0;
     $('#mailAcc').value=MAIL_ACTIVE; ensureCsel($('#mailAcc'));
-    // FIX: folder dan daftar email dijalankan paralel (bukan berurutan) supaya
-    // total waktu tunggu tidak dobel; di-await di sini supaya pemanggil (mis.
-    // overlay loading awal) tahu persis kapan semuanya benar-benar siap.
-    await Promise.all([loadMailFolders(), loadMailList()]);
+    // JANGAN di-await: folder + daftar email pertama berjalan di latar
+    // belakang. Server IMAP terukur lambat (TLS 3-8,5s, greeting s.d. 5,6s),
+    // jadi bila pemanggil menunggu ini, layar "Menyiapkan Kelola Email..."
+    // menutupi panel selama belasan detik padahal daftar akun (panggilan
+    // Supabase biasa, cepat) sudah siap. Shell langsung ditampilkan begitu
+    // akun selesai dimuat; loadMailList menampilkan cache persisten seketika
+    // bila ada, atau "Memuat email…" di area daftar saja bila belum.
+    void Promise.all([loadMailFolders(), loadMailList()]);
   }else{
     $('#mailList').innerHTML='<div class="mail-empty">Belum ada akun email.<br>Klik "⚙ Kelola Akun" untuk menambahkan.</div>';
   }
@@ -2151,11 +2155,11 @@ async function loadMailAccounts(){
   scheduleMailPrefetch();
 }
 
-// FIX: dipanggil sekali saat pertama kali membuka tab "Kelola Email". Menampilkan
-// satu layar loading tunggal yang menutupi seluruh panel selama akun, folder, dan
-// daftar email pertama disiapkan di belakang layar — baru setelah semuanya siap
-// (atau gagal) panel sebenarnya ditampilkan. Ini menghindari kesan "patah-patah"
-// (toolbar kosong dulu, lalu satu-satu bagian terisi belakangan).
+// Dipanggil sekali saat pertama kali membuka tab "Kelola Email". Overlay
+// layar penuh HANYA menutupi pemuatan daftar akun (panggilan Supabase biasa,
+// cepat). Begitu daftar akun siap, shell langsung ditampilkan — folder dan
+// daftar email IMAP yang lambat mengisi di belakang layar (cache persisten
+// membuat kunjungan berikutnya instan). Overlay tidak lagi menunggu IMAP.
 async function initMailPanel(){
   $('#mailShellLoading').style.display='flex';
   $('#mailShell').style.display='none';
