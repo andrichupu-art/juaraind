@@ -41,8 +41,32 @@ jobs:
         run: |
           set -euo pipefail
           echo "Membuat API key sementara untuk project..."
-          KEYS_JSON=$(supabase projects api-keys --project-ref lbnsteamnwxietquhmvn --output json)
-          SERVICE_KEY=$(echo "$KEYS_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(next(k['api_key'] for k in d if k.get('type')=='service_role'))")
+          supabase projects api-keys --project-ref lbnsteamnwxietquhmvn --output json > /tmp/keys.json 2>/tmp/keys.err || true
+          echo "--- metadata keys (tanpa nilai) ---"
+          python3 - << 'PYEOF'
+          import json
+          try:
+              d = json.load(open('/tmp/keys.json'))
+          except Exception as e:
+              print('keys.json tidak valid:', e)
+              print(open('/tmp/keys.err').read()[:500])
+              raise SystemExit(1)
+          items = d if isinstance(d, list) else d.get('keys', [])
+          for k in items:
+              print({kk: k.get(kk) for kk in ['id','name','type','role','disabled'] if kk in k})
+          def pick(k):
+              t = str(k.get('type','')).lower()
+              n = str(k.get('name','')).lower()
+              r = str(k.get('role','')).lower()
+              return k.get('api_key') or k.get('key') or ''
+          candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
+          if not candidates:
+              candidates = [k for k in items if 'secret' in str(k.get('type','')).lower() or 'secret' in str(k.get('name','')).lower()]
+          if not candidates:
+              raise SystemExit('Tidak ada key service_role/secret pada output CLI')
+          open('/tmp/service_key.txt','w').write(pick(candidates[0]))
+          PYEOF
+          SERVICE_KEY=$(cat /tmp/service_key.txt)
           if [ -z "$SERVICE_KEY" ]; then
             echo "Service role key tidak ditemukan."
             exit 1
