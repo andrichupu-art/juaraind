@@ -1,0 +1,84 @@
+name: Email Poll Worker (jadwal)
+
+# Pemicu poll worker dari server GitHub Actions, supaya badge/cache tetap
+# segar walau panel admin tidak sedang terbuka di browser mana pun.
+# Sebelumnya polling sepenuhnya bergantung pada tab browser yang terbuka
+# dan visible — panel tertutup berarti deteksi email baru berhenti total.
+#
+# Jadwal GitHub Actions bersifat best-effort (interval minimum 5 menit dan
+# bisa terlambat saat beban tinggi), jadi ini adalah jaring pengaman
+# server-side, bukan pengganti polling 15 detik dari frontend saat panel
+# terbuka. Mode lite=true: siklus ini hanya mencatat badge/unread dengan
+# cepat (tanpa warming daftar/isi); warming penuh tetap dilakukan siklus
+# frontend dan jalur langsung email-imap.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+    steps:
+      - name: Set up Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: 2.62.7
+
+      - name: Call email-poll-worker (lite)
+        run: |
+          set -euo pipefail
+          supabase projects api-keys --project-ref lbnsteamnwxietquhmvn --output json > /tmp/keys.json 2>/tmp/keys.err || true
+          python3 - << 'PYEOF'
+          import json
+          try:
+              d = json.load(open('/tmp/keys.json'))
+          except Exception as e:
+              print('keys.json tidak valid:', e)
+              print(open('/tmp/keys.err').read()[:500])
+              raise SystemExit(1)
+          items = d if isinstance(d, list) else d.get('keys', [])
+          def pick(k):
+              return k.get('api_key') or k.get('key') or ''
+          candidates = [k for k in items if str(k.get('type','')).lower() == 'service_role' or str(k.get('name','')).lower() == 'service_role' or str(k.get('role','')).lower() == 'service_role']
+          if not candidates:
+              candidates = [k for k in items if str(k.get('type','')).lower() == 'secret']
+          if not candidates:
+              candidates = [k for k in items if 'secret' in str(k.get('type','')).lower() or 'secret' in str(k.get('name','')).lower()]
+          if not candidates:
+              raise SystemExit('Tidak ada key service_role/secret pada output CLI')
+          open('/tmp/service_key.txt','w').write(pick(candidates[0]))
+          PYEOF
+          SERVICE_KEY=$(cat /tmp/service_key.txt)
+          if [ -z "$SERVICE_KEY" ]; then
+            echo "Service role key tidak ditemukan."
+            exit 1
+          fi
+          # --fail-with-body: kegagalan worker harus terlihat sebagai run
+          # gagal, bukan tertelan sebagai success.
+          curl -sS --fail-with-body -m 120 -X POST \
+            "https://lbnsteamnwxietquhmvn.supabase.co/functions/v1/email-poll-worker" \
+            -H "Authorization: Bearer $SERVICE_KEY" \
+            -H "Content-Type: application/json" \
+            -H "apikey: $SERVICE_KEY" \
+            -d '{"lite": true}' \
+            | tee /tmp/poll-result.json
+          echo ""
+          python3 - << 'PYEOF'
+          import json, sys
+          try:
+              d = json.load(open('/tmp/poll-result.json'))
+          except Exception as e:
+              print(f'Respons poll bukan JSON valid: {e}')
+              print(open('/tmp/poll-result.json').read()[:1000])
+              sys.exit(1)
+          print({k: d.get(k) for k in ['processed','success','failed','lite','warmed_lists','skipped_warm','deferred','deadline_hit']})
+          if d.get('error'):
+              print(f"Poll gagal: {d.get('error')}")
+              sys.exit(1)
+          PYEOF

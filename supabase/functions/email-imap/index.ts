@@ -122,6 +122,11 @@ const connectionPoolPending = new Map<string, Promise<ImapFlow>>();
 const POOL_IDLE_MS = 5 * 60 * 1000;
 const POOL_MAX_ENTRIES = 32;
 const POOL_EVICT_MIN_IDLE_MS = 60 * 1000;
+// Batas usia cache daftar untuk akun watch_notif: email baru ke akun yang
+// dipantau tidak boleh menunggu cache basi. Di atas TTL ini, list untuk akun
+// watch diambil langsung dari IMAP (dan cache ditulis ulang), bukan disajikan
+// dari email_list_cache. Akun non-watch tetap memakai cache + refresh latar.
+const LIST_CACHE_TTL_WATCH_MS = 45_000;
 
 function closePooledConnection(account_id: string, entry: PooledConnection) {
   if (connectionPool.get(account_id) === entry) connectionPool.delete(account_id);
@@ -407,7 +412,7 @@ Deno.serve(async (req: Request) => {
         const pageSize = Math.min(pageSizeValue, 100);
         const { data: cachedRow, error: cacheError } = await admin
           .from('email_list_cache')
-          .select('payload')
+          .select('payload, updated_at')
           .eq('account_id', account_id)
           .eq('folder', folder)
           .eq('page', requestedPage)
@@ -416,8 +421,23 @@ Deno.serve(async (req: Request) => {
         if (cacheError) {
           console.warn('email-imap: baca email_list_cache gagal, lanjut ke IMAP:', cacheError.message);
         } else if (cachedRow?.payload) {
-          scheduleListCacheRefresh(account_id, folder, requestedPage, pageSize);
-          return jsonResponse(cachedRow.payload);
+          const cacheAgeMs = Date.now() - new Date(cachedRow.updated_at as string).getTime();
+          let watchAccount = false;
+          if (cacheAgeMs > LIST_CACHE_TTL_WATCH_MS) {
+            const { data: accRow } = await admin
+              .from('email_accounts')
+              .select('watch_notif')
+              .eq('id', account_id)
+              .maybeSingle();
+            watchAccount = accRow?.watch_notif === true;
+          }
+          if (!watchAccount) {
+            scheduleListCacheRefresh(account_id, folder, requestedPage, pageSize);
+            return jsonResponse(cachedRow.payload);
+          }
+          // Akun watch dengan cache lebih tua dari TTL: jangan sajikan daftar
+          // basi — jatuh ke pengambilan IMAP langsung di bawah, yang hasilnya
+          // ditulis kembali ke cache.
         }
       }
     }

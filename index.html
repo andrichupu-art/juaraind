@@ -2498,7 +2498,6 @@ function releaseMailLeadership(){
   }
 }
 function refreshMailLeadership(){
-  if(document.hidden)return;
   const leader=readMailLeader();
   const now=Date.now();
   const stale=!leader || now-(Number(leader.ts)||0)>MAIL_LEADER_TTL_MS;
@@ -2573,7 +2572,11 @@ function startMailUnreadRealtime(){
 }
 
 async function checkMailNotifications(force=false){
-  if((!force && !isMailLeader()) || MAIL_WATCH_CHECKING || document.hidden || !document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length)return;
+  // Tab tersembunyi dan section Email tidak aktif TIDAK lagi menghentikan
+  // polling: leader tetap memicu worker dari latar (browser mungkin
+  // men-throttle timer tab tersembunyi, tetapi itu jauh lebih baik daripada
+  // berhenti total sampai tab dibuka/difokuskan lagi).
+  if((!force && !isMailLeader()) || MAIL_WATCH_CHECKING || !document.querySelector('#appShell')?.classList.contains('show') || !MAIL_ACCOUNTS.length)return;
   MAIL_WATCH_CHECKING=true;
   try{
     const workerResult=await sb.functions.invoke('email-poll-worker',{body:{force,active_account_id:MAIL_ACTIVE||''}});
@@ -2595,12 +2598,11 @@ async function checkMailNotifications(force=false){
 }
 
 function startMailWatch(){
-  if(document.hidden || !document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length) return;
+  if(!document.querySelector('#appShell')?.classList.contains('show') || !MAIL_ACCOUNTS.length) return;
   startMailUnreadRealtime();
   refreshMailLeadership();
   if(MAIL_LEADER_TIMER)return;
   MAIL_LEADER_TIMER=setInterval(()=>{
-    if(document.hidden){ stopMailWatch(); return; }
     refreshMailLeadership();
   }, MAIL_LEADER_HEARTBEAT_MS);
 }
@@ -2609,14 +2611,15 @@ function stopMailWatch(){
   releaseMailLeadership();
 }
 document.addEventListener('visibilitychange', ()=>{
-  if(document.hidden){ stopMailWatch(); }
-  else { startMailWatch(); }
+  // Sembunyi/terlihat sama-sama memastikan watch berjalan; tidak ada lagi
+  // penghentian saat tab disembunyikan.
+  startMailWatch();
 });
 // Tab lain baru menulis/menghapus heartbeat -> langsung ambil alih atau
 // berhenti polling tanpa menunggu interval supervisor.
 window.addEventListener('storage', e=>{
-  if(e.key!==MAIL_LEADER_KEY || document.hidden)return;
-  if(!document.querySelector('#appShell')?.classList.contains('show') || !document.querySelector('#secEmail')?.classList.contains('active') || !MAIL_ACCOUNTS.length)return;
+  if(e.key!==MAIL_LEADER_KEY)return;
+  if(!document.querySelector('#appShell')?.classList.contains('show') || !MAIL_ACCOUNTS.length)return;
   refreshMailLeadership();
 });
 // Lepaskan kepemimpinan saat tab ditutup supaya tab lain tidak menunggu TTL.

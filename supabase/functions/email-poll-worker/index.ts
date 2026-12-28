@@ -80,10 +80,12 @@ Deno.serve(async (req: Request) => {
 
   let force = false;
   let activeAccountId = '';
+  let lite = false;
   try {
     const body = await req.json();
     force = body?.force === true;
     activeAccountId = typeof body?.active_account_id === 'string' ? body.active_account_id : '';
+    lite = body?.lite === true;
   } catch {
     // Cron sering mengirim body kosong.
   }
@@ -124,8 +126,20 @@ Deno.serve(async (req: Request) => {
   const previousErrors = new Map(
     (queueStates || []).map((state) => [String(state.account_id), state.last_error as string | null]),
   );
+  // Keadaan unread/total sebelum siklus ini, untuk keputusan poll ringan:
+  // bila total dan unseen tidak berubah, isi mailbox sama persis dengan
+  // siklus lalu — FETCH envelope + upsert cache hanya membakar waktu siklus
+  // dan menunda akun berikutnya. Siklus seperti itu cukup mencatat badge.
+  const { data: prevUnreadRows } = accountIds.length
+    ? await admin.from('email_unread_states').select('account_id, total, unseen').in('account_id', accountIds)
+    : { data: [] as Array<{ account_id: string; total: number; unseen: number }> };
+  const previousUnread = new Map(
+    (prevUnreadRows || []).map((s) => [String(s.account_id), { total: Number(s.total) || 0, unseen: Number(s.unseen) || 0 }]),
+  );
   let success = 0;
   let failed = 0;
+  let warmedLists = 0;
+  let skippedWarm = 0;
   // Akun yang terlewati karena deadline tercapai sebelum sempat diproses.
   // Konkurensi 2 membuat "terlewati" selalu berada di ekor antrean claimed,
   // jadi aman dikembalikan ke antrean tanpa menyentuh akun yang sudah selesai.
@@ -185,6 +199,15 @@ Deno.serve(async (req: Request) => {
       // browser/device mana pun dijawab dari email_list_cache dalam
       // hitungan milidetik, bukan menunggu handshake IMAP yang lambat.
       // Kegagalan penghangatan tidak menggagalkan polling badge.
+      // Poll ringan: warming daftar/isi hanya dilakukan bila ada perubahan
+      // (total/unseen berubah sejak siklus lalu) atau mode lite tidak diminta.
+      // Siklus terjadwal dari server memakai lite=true untuk sekadar mencatat
+      // badge dengan cepat; warming penuh tetap terjadi pada siklus frontend
+      // saat ada email baru, dan daftar yang dibuka user selalu disegarkan
+      // jalur email-imap.
+      const previousUnreadState = previousUnread.get(accountId);
+      const changed = !previousUnreadState || previousUnreadState.total !== total || previousUnreadState.unseen !== unseen;
+      if (!lite && changed) {
       try {
         const pageSize = 10;
         const lock = await client.getMailboxLock('INBOX');
@@ -224,6 +247,7 @@ Deno.serve(async (req: Request) => {
             updated_at: now,
           }, { onConflict: 'account_id,folder,page,page_size' });
           if (cacheError) console.warn('Gagal menghangatkan cache daftar email:', accountId, cacheError.message);
+          else warmedLists++;
         } finally {
           lock.release();
         }
@@ -270,6 +294,9 @@ Deno.serve(async (req: Request) => {
         }
       } catch (warmErr) {
         console.warn('Penghangatan cache daftar email gagal:', accountId, warmErr instanceof Error ? warmErr.message : String(warmErr));
+      }
+      } else {
+        skippedWarm++;
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -322,6 +349,9 @@ Deno.serve(async (req: Request) => {
     processed: queue.length,
     success,
     failed,
+    lite,
+    warmed_lists: warmedLists,
+    skipped_warm: skippedWarm,
     deferred: deferredAccountIds.length,
     deadline_hit: deferredAccountIds.length > 0,
   });
